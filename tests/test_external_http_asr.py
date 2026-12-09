@@ -87,10 +87,13 @@ def test_external_http_asr_reads_settings_repo_override():
 def test_external_asr_settings_api_endpoints(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     import app as app_pkg
+    from app.config import config
     from app.repositories.settings import SettingsRepository
 
     monkeypatch.setenv("STORAGE_DB_PATH", str(tmp_path / "ext_asr.db"))
     monkeypatch.setenv("DEPLOYMENT_MODE", "local")
+    monkeypatch.setattr(config.deployment, "mode", "local")
+    monkeypatch.setattr(config.server, "host", "127.0.0.1")
     monkeypatch.setenv("LLM_MOCK", "true")
     monkeypatch.setenv("TEST_AUTH_BYPASS", "1")
     application = app_pkg.create_app()
