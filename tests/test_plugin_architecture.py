@@ -114,6 +114,7 @@ def test_entry_point_discovery_isolates_broken_plugins(monkeypatch):
 
 
 def test_external_asr_privacy_and_availability(monkeypatch):
+    monkeypatch.setattr("engine.asr.external_http_engine._DEFAULT_SETTINGS_REPO", None)
     monkeypatch.delenv("EXTERNAL_ASR_BASE_URL", raising=False)
     monkeypatch.delenv("EXTERNAL_ASR_ALLOW_PUBLIC", raising=False)
     status = check_external_asr_availability()

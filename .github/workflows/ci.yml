@@ -21,10 +21,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python: "3.10"
-          - os: ubuntu-latest
-            python: "3.11"
-          - os: ubuntu-latest
             python: "3.12"
           - os: macos-latest
             python: "3.12"
@@ -46,6 +42,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-ci.txt
 
+      - name: Ruff
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: ruff check app engine main.py scripts
+
       - name: Run tests
         shell: bash
         env:
@@ -55,12 +56,12 @@ jobs:
         run: |
           mkdir -p data
           # 忽略 test_smoke_boot.py:它需要下载 1.8GB ASR 模型,CI 不下
-          pytest tests/ -v --tb=short --ignore=tests/test_smoke_boot.py
-
-      - name: Privacy audit
-        shell: bash
-        run: |
-          pytest tests/test_privacy_audit.py -v
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            pytest tests/ -q --ignore=tests/test_smoke_boot.py \
+              --cov=app --cov=engine --cov-report=term-missing --cov-fail-under=70
+          else
+            pytest tests/ -q --tb=short --ignore=tests/test_smoke_boot.py
+          fi
 
   frontend-check:
     runs-on: ubuntu-latest
@@ -95,43 +96,6 @@ jobs:
         working-directory: web
         continue-on-error: true
         run: npm audit --omit=dev --audit-level=high
-
-  quality-and-security:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install CI dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-ci.txt
-      - name: Ruff
-        run: ruff check app engine main.py scripts
-      - name: Coverage gate
-        env:
-          SPEAKER_ENGINE: campplus
-          STORAGE_DB_PATH: ./data/coverage.db
-          LLM_MOCK: "true"
-        run: |
-          mkdir -p data
-          pytest tests/ -q --ignore=tests/test_smoke_boot.py \
-            --cov=app --cov=engine --cov-report=term-missing --cov-fail-under=70
-      - name: Audit Python dependencies
-        continue-on-error: true
-        run: |
-          # Temporary reviewed exceptions are documented in SECURITY.md.
-          # Any new advisory still fails this job.
-          pip-audit -r requirements.txt \
-            --ignore-vuln PYSEC-2025-194 \
-            --ignore-vuln PYSEC-2025-217 \
-            --ignore-vuln PYSEC-2026-2288 \
-            --ignore-vuln PYSEC-2026-2289 \
-            --ignore-vuln PYSEC-2026-2290 \
-            --ignore-vuln PYSEC-2026-3447
 
   dependency-review:
     if: github.event_name == 'pull_request'

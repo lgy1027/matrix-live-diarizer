@@ -124,3 +124,7 @@ def test_external_asr_settings_api_endpoints(tmp_path, monkeypatch):
     )
     assert r_clear.status_code == 200
     assert r_clear.json()["has_api_key"] is False
+
+    from engine.asr.external_http_engine import set_external_asr_settings_repo
+
+    set_external_asr_settings_repo(None)
