@@ -10,6 +10,82 @@ ALLOWED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".w
 UPLOAD_READ_SIZE = 1024 * 1024
 
 
+def plan_audio_chunks(
+    audio: np.ndarray,
+    sample_rate: int,
+    target_duration: float,
+    overlap_duration: float,
+) -> list[tuple[float, float]]:
+    """Build ordered windows, nudging boundaries toward low-energy regions.
+
+    The overlap is kept in the input windows, while the processor later gives
+    every timestamp a single owner. This preserves context without duplicating
+    transcript text at chunk boundaries.
+    """
+    if sample_rate <= 0 or target_duration <= 0 or overlap_duration < 0:
+        raise ValueError("音频分段配置无效")
+    if overlap_duration >= target_duration:
+        raise ValueError("音频分段重叠必须小于目标时长")
+    total_samples = len(audio)
+    if total_samples == 0:
+        return []
+    total_duration = total_samples / float(sample_rate)
+    target = float(target_duration)
+    overlap = float(overlap_duration)
+    # 250ms non-overlapping RMS blocks find a nearby pause in O(N) time
+    # without O(N * frame) time-domain convolution on hour-long recordings.
+    frame = max(1, int(sample_rate * 0.25))
+    sq = np.square(np.asarray(audio, dtype=np.float32))
+    n_blocks = total_samples // frame
+    if n_blocks > 0:
+        block_rms = np.sqrt(
+            np.maximum(0.0, sq[: n_blocks * frame].reshape(n_blocks, frame).mean(axis=1))
+        )
+    else:
+        block_rms = np.array([float(np.sqrt(np.maximum(0.0, sq.mean())))], dtype=np.float32)
+    block_sec = frame / float(sample_rate)
+    plan: list[tuple[float, float]] = []
+    start = 0.0
+    while start < total_duration:
+        nominal_end = min(total_duration, start + target)
+        end = nominal_end
+        if nominal_end < total_duration:
+            radius = min(10.0, max(2.0, target / 4.0))
+            lower = max(start + min(30.0, target * 0.5), nominal_end - radius)
+            upper = min(total_duration, nominal_end + radius)
+            lo = max(0, int(lower / block_sec))
+            hi = min(len(block_rms), max(lo + 1, int(upper / block_sec)))
+            if hi > lo:
+                end = (float(np.argmin(block_rms[lo:hi]) + lo) + 0.5) * block_sec
+                end = min(total_duration, max(lower, end))
+        if end <= start:
+            end = nominal_end
+        plan.append((start, end))
+        if end >= total_duration:
+            break
+        start = max(start + 0.5, end - overlap)
+    return plan
+
+
+def plan_time_chunks(
+    total_duration: float, target_duration: float, overlap_duration: float
+) -> list[tuple[float, float]]:
+    """Build a low-memory fallback plan when waveform decoding is deferred."""
+    if total_duration <= 0 or target_duration <= 0 or overlap_duration < 0:
+        raise ValueError("音频分段配置无效")
+    if overlap_duration >= target_duration:
+        raise ValueError("音频分段重叠必须小于目标时长")
+    plan: list[tuple[float, float]] = []
+    start = 0.0
+    while start < total_duration:
+        end = min(total_duration, start + target_duration)
+        plan.append((start, end))
+        if end >= total_duration:
+            break
+        start = max(start + 0.5, end - overlap_duration)
+    return plan
+
+
 class UploadTooLargeError(ValueError):
     """Raised after an upload crosses its configured byte limit."""
 

@@ -3,6 +3,7 @@ import { ref, onMounted, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useI18n } from 'vue-i18n'
+import { login } from '../api/auth'
 import { setLocale } from '../i18n'
 
 const route = useRoute()
@@ -37,38 +38,13 @@ async function submit() {
   }
   errMsg.value = ''
   submitting.value = true
-  const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), 30000)
   try {
-    let r: Response
-    try {
-      r = await fetch('/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: username.value, password: password.value }),
-        signal: ctrl.signal,
-      })
-    } catch (e) {
-      errMsg.value =
-        e instanceof DOMException && e.name === 'AbortError'
-          ? t('login.err.timeout') || '请求超时,请重试'
-          : e instanceof Error
-            ? e.message
-            : String(e)
-      return
-    }
-    if (!r.ok) {
-      const d = await r.json().catch(() => ({}))
-      errMsg.value = d.detail || t('login.err.fail') || '登录失败'
-      return
-    }
-    const data = await r.json()
+    const data = await login(username.value, password.value)
     auth.setToken(data.token, data.user, remember.value)
     router.push(safeNext.value)
   } catch (e) {
-    errMsg.value = e instanceof Error ? e.message : String(e)
+    errMsg.value = e instanceof Error ? e.message : t('login.err.fail') || '登录失败'
   } finally {
-    clearTimeout(timer)
     submitting.value = false
   }
 }

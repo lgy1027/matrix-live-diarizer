@@ -10,6 +10,25 @@ STRONG_SAMPLE_MIN_QUALITY = 0.6
 STRONG_SAMPLE_MIN_SPEECH_SEC = 3.0
 
 
+def apply_snorm(
+    raw_score: float,
+    probe_cohort_scores: np.ndarray | list[float] | None,
+    enroll_cohort_scores: np.ndarray | list[float] | None,
+) -> float:
+    """Symmetric Score Normalization (S-Norm) for cross-device calibration."""
+    if not probe_cohort_scores or not enroll_cohort_scores:
+        return raw_score
+    p = np.asarray(probe_cohort_scores, dtype=np.float32)
+    e = np.asarray(enroll_cohort_scores, dtype=np.float32)
+    if p.size < 2 or e.size < 2:
+        return raw_score
+    p_std = max(float(np.std(p)), 1e-4)
+    e_std = max(float(np.std(e)), 1e-4)
+    z_probe = (raw_score - float(np.mean(p))) / p_std
+    z_enroll = (raw_score - float(np.mean(e))) / e_std
+    return 0.5 * (z_probe + z_enroll)
+
+
 @dataclass(frozen=True)
 class IdentityMatchDecision:
     person_id: str | None
@@ -17,11 +36,103 @@ class IdentityMatchDecision:
     status: str
 
 
+def _rank_people_with_entries(
+    embedding: np.ndarray,
+    samples: list[dict],
+    *,
+    model_id: str | None = None,
+) -> tuple[list[tuple[str, float]], dict[str, list[tuple[np.ndarray, float, float, bool]]]]:
+    if not samples:
+        return [], {}
+    current = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(current))
+    if not current.size or norm <= 1e-8 or not np.isfinite(current).all():
+        return [], {}
+    if model_id is None:
+        candidate_model_ids = {
+            str(sample.get("model_id"))
+            for sample in samples
+            if sample.get("model_id")
+        }
+        if len(candidate_model_ids) != 1:
+            return [], {}
+        model_id = candidate_model_ids.pop()
+    current_unit = current / norm
+    per_person: dict[str, list[tuple[np.ndarray, float, float, bool]]] = {}
+    for sample in samples:
+        sample_model_id = sample.get("model_id")
+        if not sample_model_id or sample_model_id != model_id:
+            continue
+        raw = sample.get("embedding")
+        if not raw:
+            continue
+        known = np.frombuffer(raw, dtype=np.float32)
+        if known.size != current.size or not np.isfinite(known).all():
+            continue
+        known_norm = float(np.linalg.norm(known))
+        if known_norm <= 1e-8:
+            continue
+        known_unit = known / known_norm
+        score = float(np.dot(current_unit, known_unit))
+        quality = float(sample.get("quality_score") or 0.7)
+        speech_sec = float(sample.get("effective_speech_sec") or 3.0)
+        weight = max(0.25, min(1.0, quality)) * min(2.0, max(0.5, speech_sec / 3.0))
+        is_strong = (
+            float(sample.get("quality_score") or 0.0) >= STRONG_SAMPLE_MIN_QUALITY
+            and float(sample.get("effective_speech_sec") or 0.0) >= STRONG_SAMPLE_MIN_SPEECH_SEC
+        )
+        per_person.setdefault(sample["person_id"], []).append((known_unit, weight, score, is_strong))
+    if not per_person:
+        return [], {}
+
+    def _person_score(entries: list[tuple[np.ndarray, float, float, bool]]) -> float:
+        if len(entries) == 1:
+            return entries[0][2]
+        vecs = np.stack([item[0] for item in entries])
+        weights = np.array([item[1] for item in entries], dtype=np.float32)
+        centroid = np.average(vecs, axis=0, weights=weights)
+        c_norm = float(np.linalg.norm(centroid))
+        centroid_score = (
+            float(np.dot(current_unit, centroid / c_norm)) if c_norm > 1e-8 else 0.0
+        )
+        top_k = sorted((item[2] for item in entries), reverse=True)[:2]
+        top_k_score = sum(top_k) / len(top_k)
+        return 0.55 * centroid_score + 0.45 * top_k_score
+
+    ranked = sorted(
+        ((person_id, _person_score(entries)) for person_id, entries in per_person.items()),
+        key=lambda item: item[1], reverse=True,
+    )
+    return ranked, per_person
+
+
+def _rank_people(
+    embedding: np.ndarray,
+    samples: list[dict],
+    *,
+    model_id: str | None = None,
+) -> list[tuple[str, float]]:
+    ranked, _ = _rank_people_with_entries(embedding, samples, model_id=model_id)
+    return ranked
+
+
+def _select_from_ranked(
+    ranked: list[tuple[str, float]], *, threshold: float, margin: float
+) -> tuple[str | None, float]:
+    if not ranked:
+        return None, 0.0
+    person_id, score = ranked[0]
+    runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
+    if score < threshold or score - runner_up < margin:
+        return None, score
+    return person_id, score
+
+
 def match_person(
     embedding: np.ndarray,
     samples: list[dict],
     *,
-    threshold: float = 0.78,
+    threshold: float = 0.55,
     margin: float = 0.03,
     model_id: str | None = None,
 ) -> tuple[str | None, float]:
@@ -31,47 +142,23 @@ def match_person(
     considered. The caller must persist the result as an unconfirmed suggestion
     and require a person to confirm it.
     """
-    current = np.asarray(embedding, dtype=np.float32).reshape(-1)
-    norm = float(np.linalg.norm(current))
-    if not current.size or norm <= 1e-8:
-        return None, 0.0
-    if model_id is None:
-        candidate_model_ids = {
-            str(sample.get("model_id"))
-            for sample in samples
-            if sample.get("model_id")
-        }
-        if len(candidate_model_ids) != 1:
-            return None, 0.0
-        model_id = candidate_model_ids.pop()
-    scores: dict[str, list[float]] = {}
-    for sample in samples:
-        sample_model_id = sample.get("model_id")
-        if not sample_model_id or sample_model_id != model_id:
-            continue
-        raw = sample.get("embedding")
-        if not raw:
-            continue
-        known = np.frombuffer(raw, dtype=np.float32)
-        if known.size != current.size:
-            continue
-        denominator = norm * float(np.linalg.norm(known))
-        if denominator <= 1e-8:
-            continue
-        score = float(np.dot(current, known) / denominator)
-        scores.setdefault(sample["person_id"], []).append(score)
-    if not scores:
-        return None, 0.0
-    ranked = sorted(
-        ((person_id, max(values)) for person_id, values in scores.items()),
-        key=lambda item: item[1], reverse=True,
-    )
-    person_id, score = ranked[0]
-    # Require both absolute confidence and separation from the runner-up.
-    runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
-    if score < threshold or score - runner_up < margin:
-        return None, score
-    return person_id, score
+    ranked = _rank_people(embedding, samples, model_id=model_id)
+    return _select_from_ranked(ranked, threshold=threshold, margin=margin)
+
+
+def _person_similarity(
+    query_unit: np.ndarray,
+    entries: list[tuple[np.ndarray, float, float, bool]] | list[tuple[np.ndarray, float]],
+) -> float:
+    if len(entries) == 1:
+        return float(np.dot(query_unit, entries[0][0]))
+    vecs = np.stack([item[0] for item in entries])
+    weights = np.array([item[1] for item in entries], dtype=np.float32)
+    centroid = np.average(vecs, axis=0, weights=weights)
+    c_norm = float(np.linalg.norm(centroid))
+    centroid_score = float(np.dot(query_unit, centroid / c_norm)) if c_norm > 1e-8 else 0.0
+    top_k = sorted((float(np.dot(query_unit, item[0])) for item in entries), reverse=True)[:2]
+    return 0.55 * centroid_score + 0.45 * (sum(top_k) / len(top_k))
 
 
 def classify_person_match(
@@ -86,6 +173,7 @@ def classify_person_match(
     auto_margin: float,
     min_auto_samples: int = 2,
     min_auto_speech_sec: float = 5.0,
+    meeting_cohort_vectors: list[np.ndarray] | None = None,
 ) -> IdentityMatchDecision:
     """Classify a compatible voice match without treating weak evidence as identity.
 
@@ -93,44 +181,78 @@ def classify_person_match(
     additionally needs a stricter candidate/margin, enough aggregate speech,
     and multiple independently strong enrollment samples from that same person.
     """
-    person_id, score = match_person(
-        embedding,
-        samples,
-        threshold=suggestion_threshold,
-        margin=suggestion_margin,
-        model_id=model_id,
+    ranked, per_person = _rank_people_with_entries(embedding, samples, model_id=model_id)
+    person_id, score = _select_from_ranked(
+        ranked, threshold=suggestion_threshold, margin=suggestion_margin
     )
     if person_id is None:
+        # 跨设备/跨麦场景下对边界分数用 S-Norm 队列校准：仅当有 >= 3 名候选人作为背景队列、
+        # 原始余弦分处于临界灰度带且相对其它候选人具备显著 Margin 与高 Z-Score 时才给出建议。
+        if (
+            ranked
+            and len(per_person) >= 3
+            and ranked[0][1] >= suggestion_threshold - 0.04
+        ):
+            top_id, top_score = ranked[0]
+            runner_up = ranked[1][1]
+            if top_score - runner_up >= suggestion_margin:
+                current = np.asarray(embedding, dtype=np.float32).reshape(-1)
+                c_norm = float(np.linalg.norm(current))
+                if c_norm > 1e-8:
+                    current_unit = current / c_norm
+                    centroids: dict[str, np.ndarray] = {}
+                    for pid, entries in per_person.items():
+                        vecs = np.stack([item[0] for item in entries])
+                        weights = np.array([item[1] for item in entries], dtype=np.float32)
+                        c = np.average(vecs, axis=0, weights=weights)
+                        cn = float(np.linalg.norm(c))
+                        if cn > 1e-8:
+                            centroids[pid] = c / cn
+                    top_centroid = centroids.get(top_id)
+                    other_ids = [pid for pid in centroids if pid != top_id]
+                    if top_centroid is not None and len(other_ids) >= 2:
+                        probe_cohort = [float(np.dot(current_unit, centroids[pid])) for pid in other_ids]
+                        enroll_cohort = [float(np.dot(top_centroid, centroids[pid])) for pid in other_ids]
+                        z_score = apply_snorm(top_score, probe_cohort, enroll_cohort)
+                        if z_score >= 2.5:
+                            return IdentityMatchDecision(top_id, top_score, "suggested")
+        # 本场会议内说话人队列自校准：当同一场会议中有 >= 2 个其他说话人时，
+        # 若候选人相对同场其他说话人显著突出（高 Z-Score 且领先第二高说话人 >= 0.15），
+        # 即使跨设备导致绝对分略低于固定阈值，也可安全给出温和建议。
+        if (
+            ranked
+            and meeting_cohort_vectors
+            and len(meeting_cohort_vectors) >= 2
+            and ranked[0][1] >= max(0.45, suggestion_threshold - 0.12)
+        ):
+            top_id, top_score = ranked[0]
+            runner_up_person = ranked[1][1] if len(ranked) > 1 else -1.0
+            if top_score - runner_up_person >= suggestion_margin:
+                target_entries = per_person.get(top_id, [])
+                other_scores: list[float] = []
+                for other_vec in meeting_cohort_vectors:
+                    ov = np.asarray(other_vec, dtype=np.float32).reshape(-1)
+                    onorm = float(np.linalg.norm(ov))
+                    if ov.size and onorm > 1e-8 and np.isfinite(ov).all():
+                        other_scores.append(_person_similarity(ov / onorm, target_entries))
+                if len(other_scores) >= 2:
+                    mean_other = float(np.mean(other_scores))
+                    std_other = max(float(np.std(other_scores)), 0.05)
+                    z_meeting = (top_score - mean_other) / std_other
+                    if z_meeting >= 2.5 and (top_score - max(other_scores)) >= 0.15:
+                        return IdentityMatchDecision(top_id, top_score, "suggested")
         return IdentityMatchDecision(None, score, "anonymous")
 
-    auto_person_id, _ = match_person(
-        embedding,
-        samples,
-        threshold=auto_threshold,
-        margin=auto_margin,
-        model_id=model_id,
+    auto_person_id, _ = _select_from_ranked(
+        ranked, threshold=auto_threshold, margin=auto_margin
     )
-    current = np.asarray(embedding, dtype=np.float32).reshape(-1)
-    current_norm = float(np.linalg.norm(current))
     strong_sample_count = 0
-    if auto_person_id == person_id and current_norm > 1e-8:
-        for sample in samples:
-            if (
-                sample.get("person_id") != person_id
-                or sample.get("model_id") != model_id
-                or not sample.get("embedding")
-                or float(sample.get("quality_score") or 0.0) < STRONG_SAMPLE_MIN_QUALITY
-                or float(sample.get("effective_speech_sec") or 0.0) < STRONG_SAMPLE_MIN_SPEECH_SEC
-            ):
-                continue
-            known = np.frombuffer(sample["embedding"], dtype=np.float32)
-            if known.size != current.size:
-                continue
-            denominator = current_norm * float(np.linalg.norm(known))
-            if denominator <= 1e-8:
-                continue
-            if float(np.dot(current, known) / denominator) >= auto_threshold:
-                strong_sample_count += 1
+    if auto_person_id == person_id:
+        strong_sample_count = sum(
+            1
+            for _, _, sample_score, is_strong in per_person.get(person_id, ())
+            if is_strong and sample_score >= auto_threshold
+        )
 
     if (
         auto_person_id == person_id

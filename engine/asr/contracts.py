@@ -1,8 +1,25 @@
 """Stable, provider-neutral result contract shared by all ASR engines."""
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
 import math
+import numpy as np
+
+
+@runtime_checkable
+class ASRProvider(Protocol):
+    """Plugin contract for built-in and third-party ASR providers."""
+
+    device: str
+    initialized: bool
+
+    def is_silent(self, audio_data: np.ndarray, use_vad: bool = False) -> bool: ...
+
+    def evaluate_audio_quality(self, audio_data: np.ndarray) -> dict[str, Any]: ...
+
+    async def run_asr(
+        self, audio_data: np.ndarray, use_preprocessing: bool = True
+    ) -> "ASRResult | dict[str, Any]": ...
 
 
 TimestampGranularity = Literal["none", "segment", "word"]

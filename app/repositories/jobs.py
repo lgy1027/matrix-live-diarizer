@@ -1,6 +1,7 @@
 """Durable local processing jobs."""
 from __future__ import annotations
 import logging
+import json
 import uuid
 from typing import Optional
 
@@ -27,6 +28,101 @@ class JobRepository:
             )
             conn.commit()
         return job_id
+
+    def initialize_chunks(self, job_id: str, chunks: list[tuple[float, float]]) -> int:
+        """Persist a deterministic chunk plan without overwriting completed work."""
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT COUNT(*) FROM processing_job_chunks WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+            if existing:
+                return int(existing)
+            conn.executemany(
+                """INSERT INTO processing_job_chunks
+                   (job_id, chunk_index, start_sec, end_sec)
+                   VALUES (?, ?, ?, ?)""",
+                [(job_id, index, float(start), float(end))
+                 for index, (start, end) in enumerate(chunks)],
+            )
+            conn.commit()
+        return len(chunks)
+
+    def list_chunks(self, job_id: str) -> list[dict]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM processing_job_chunks
+                   WHERE job_id = ? ORDER BY chunk_index ASC""", (job_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def claim_chunks(self, job_id: str, limit: int) -> list[dict]:
+        """Atomically claim up to ``limit`` queued chunks for one job."""
+        if limit <= 0:
+            return []
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT * FROM processing_job_chunks
+                   WHERE job_id = ? AND status = 'queued'
+                   ORDER BY chunk_index ASC LIMIT ?""", (job_id, limit)
+            ).fetchall()
+            if not rows:
+                conn.commit()
+                return []
+            ids = [row["id"] for row in rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"""UPDATE processing_job_chunks
+                    SET status = 'running', attempt_count = attempt_count + 1,
+                        started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id IN ({placeholders})""", ids,
+            )
+            conn.commit()
+            rows = conn.execute(
+                f"""SELECT * FROM processing_job_chunks
+                    WHERE id IN ({placeholders}) ORDER BY chunk_index ASC""",
+                ids,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def complete_chunk(self, job_id: str, chunk_index: int, result: dict) -> bool:
+        with self.db.connect() as conn:
+            cursor = conn.execute(
+                """UPDATE processing_job_chunks
+                   SET status = 'completed', result_json = ?, error_message = NULL,
+                       finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ? AND chunk_index = ? AND status = 'running'""",
+                (json.dumps(result, ensure_ascii=False), job_id, chunk_index),
+            )
+            conn.commit()
+        return cursor.rowcount > 0
+
+    def fail_chunk(self, job_id: str, chunk_index: int, error: str, *, retryable: bool) -> bool:
+        status = "queued" if retryable else "failed"
+        with self.db.connect() as conn:
+            cursor = conn.execute(
+                """UPDATE processing_job_chunks
+                   SET status = ?, error_message = ?,
+                       finished_at = CASE WHEN ? = 'failed' THEN CURRENT_TIMESTAMP ELSE NULL END,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ? AND chunk_index = ? AND status = 'running'""",
+                (status, str(error)[:1000], status, job_id, chunk_index),
+            )
+            conn.commit()
+        return cursor.rowcount > 0
+
+    def reset_running_chunks(self, job_id: str) -> int:
+        with self.db.connect() as conn:
+            cursor = conn.execute(
+                """UPDATE processing_job_chunks
+                   SET status = 'queued', error_message = NULL,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE job_id = ? AND status = 'running'""", (job_id,)
+            )
+            conn.commit()
+        return cursor.rowcount
 
     def enqueue_refinement(
         self, meeting_id: str, *, allow_live: bool = False
@@ -81,11 +177,13 @@ class JobRepository:
                 (job_id, meeting_id),
             )
             conn.commit()
-        # 入队后清理每 meeting 堆积的已完成 job,防表无限膨胀
-        self.prune_finished()
+        # 入队后清理当前 meeting 堆积的已完成 job,防表无限膨胀
+        self.prune_finished(meeting_id=meeting_id)
         return job_id, True
 
-    def prune_finished(self, keep_per_meeting: int = 5) -> int:
+    def prune_finished(
+        self, keep_per_meeting: int = 5, *, meeting_id: str | None = None
+    ) -> int:
         """删除每 meeting 超过 keep_per_meeting 的已完成(cancelled/completed/failed)旧 job。
 
         防止 processing_jobs 表随 reprocess/重试无限累积。
@@ -93,10 +191,16 @@ class JobRepository:
         from collections import defaultdict
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            where = "status IN ('cancelled', 'completed', 'failed')"
+            params: list = []
+            if meeting_id is not None:
+                where += " AND meeting_id = ?"
+                params.append(meeting_id)
             rows = conn.execute(
-                """SELECT meeting_id, id FROM processing_jobs
-                   WHERE status IN ('cancelled', 'completed', 'failed')
-                   ORDER BY meeting_id, created_at DESC"""
+                f"""SELECT meeting_id, id FROM processing_jobs
+                    WHERE {where}
+                    ORDER BY meeting_id, created_at DESC""",
+                params,
             ).fetchall()
             seen: dict = defaultdict(int)
             to_delete: list = []
@@ -118,15 +222,42 @@ class JobRepository:
     def get(self, job_id: str) -> Optional[dict]:
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM processing_jobs WHERE id = ?", (job_id,)
+                """SELECT j.*,
+                          COALESCE(c.chunk_total, 0) AS chunk_total,
+                          COALESCE(c.chunk_completed, 0) AS chunk_completed,
+                          COALESCE(c.chunk_failed, 0) AS chunk_failed
+                   FROM processing_jobs j
+                   LEFT JOIN (
+                       SELECT job_id,
+                              COUNT(*) AS chunk_total,
+                              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS chunk_completed,
+                              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS chunk_failed
+                       FROM processing_job_chunks
+                       WHERE job_id = ?
+                       GROUP BY job_id
+                   ) c ON c.job_id = j.id
+                   WHERE j.id = ?""",
+                (job_id, job_id),
             ).fetchone()
         return dict(row) if row else None
 
     def list(self, limit: int = 100) -> list[dict]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                """SELECT j.*, m.title AS meeting_title, m.original_filename
-                   FROM processing_jobs j JOIN meetings m ON m.id = j.meeting_id
+                """SELECT j.*, m.title AS meeting_title, m.original_filename,
+                          COALESCE(c.chunk_total, 0) AS chunk_total,
+                          COALESCE(c.chunk_completed, 0) AS chunk_completed,
+                          COALESCE(c.chunk_failed, 0) AS chunk_failed
+                   FROM processing_jobs j
+                   JOIN meetings m ON m.id = j.meeting_id
+                   LEFT JOIN (
+                       SELECT job_id,
+                              COUNT(*) AS chunk_total,
+                              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS chunk_completed,
+                              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS chunk_failed
+                       FROM processing_job_chunks
+                       GROUP BY job_id
+                   ) c ON c.job_id = j.id
                    ORDER BY j.created_at DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
@@ -135,8 +266,20 @@ class JobRepository:
     def latest_for_meeting(self, meeting_id: str) -> Optional[dict]:
         with self.db.connect() as conn:
             row = conn.execute(
-                """SELECT * FROM processing_jobs
-                   WHERE meeting_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                """SELECT j.*,
+                          COALESCE(c.chunk_total, 0) AS chunk_total,
+                          COALESCE(c.chunk_completed, 0) AS chunk_completed,
+                          COALESCE(c.chunk_failed, 0) AS chunk_failed
+                   FROM processing_jobs j
+                   LEFT JOIN (
+                       SELECT job_id,
+                              COUNT(*) AS chunk_total,
+                              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS chunk_completed,
+                              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS chunk_failed
+                       FROM processing_job_chunks
+                       GROUP BY job_id
+                   ) c ON c.job_id = j.id
+                   WHERE j.meeting_id = ? ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1""",
                 (meeting_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -314,7 +457,25 @@ class JobRepository:
             conn.commit()
             if cursor.rowcount == 0:
                 return None
-        return self.get(row["id"])
+            claimed = conn.execute(
+                """SELECT j.*,
+                          COALESCE(c.chunk_total, 0) AS chunk_total,
+                          COALESCE(c.chunk_completed, 0) AS chunk_completed,
+                          COALESCE(c.chunk_failed, 0) AS chunk_failed
+                   FROM processing_jobs j
+                   LEFT JOIN (
+                       SELECT job_id,
+                              COUNT(*) AS chunk_total,
+                              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS chunk_completed,
+                              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS chunk_failed
+                       FROM processing_job_chunks
+                       WHERE job_id = ?
+                       GROUP BY job_id
+                   ) c ON c.job_id = j.id
+                   WHERE j.id = ?""",
+                (row["id"], row["id"]),
+            ).fetchone()
+        return dict(claimed) if claimed else None
 
     def recover_interrupted(self) -> int:
         """Service restarts turn running work back into queued work.
@@ -338,14 +499,15 @@ class JobRepository:
                            finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                        WHERE status = 'running' AND cancel_requested = 1""",
                 )
-                for row in cancelled_rows:
-                    conn.execute(
-                        """UPDATE meetings
-                           SET status = 'failed', error_message = '任务已取消',
-                               updated_at = CURRENT_TIMESTAMP
-                           WHERE id = ?""",
-                        (row["meeting_id"],),
-                    )
+                meeting_ids = list({row["meeting_id"] for row in cancelled_rows})
+                placeholders = ",".join("?" for _ in meeting_ids)
+                conn.execute(
+                    f"""UPDATE meetings
+                        SET status = 'failed', error_message = '任务已取消',
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id IN ({placeholders})""",
+                    meeting_ids,
+                )
             # 其余 running(未被取消的)回 queued 重跑
             cursor = conn.execute(
                 """UPDATE processing_jobs
@@ -353,6 +515,15 @@ class JobRepository:
                        error_message = NULL, started_at = NULL,
                        updated_at = CURRENT_TIMESTAMP
                    WHERE status = 'running'"""
+            )
+            conn.execute(
+                """UPDATE processing_job_chunks
+                   SET status = 'queued', error_message = NULL,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE status = 'running'
+                     AND job_id IN (
+                       SELECT id FROM processing_jobs WHERE status = 'queued'
+                     )"""
             )
             # 清理崩溃前未 finalize 的 live 孤儿会议(source=live, status=processing,
             # 无 active job):标 failed 让用户可 reprocess/编辑/删除,而非永久卡

@@ -21,28 +21,37 @@ Turn a meeting recording into a structured, speaker-attributed, correctable, exp
 
 Two paths in one tool, covering a meeting from live capture to post-meeting processing:
 
-- 📤 **Upload a recording (post-meeting quality path)**: decode → ASR → optional pyannote multi-speaker diarization → voice-match enrolled people → store → correct / summarize / export.
-- ⚡ **Live captions (during the meeting)**: browser mic → VAD segmenting → ASR → voice-identify enrolled people → stream segments as they are spoken and persist them.
+- 📤 **Upload a recording (post-meeting quality path)**: decode → ASR → multi-speaker diarization (`pyannote` first, seamless fallback to local 3D-Speaker spectral clustering without token) → voice-match enrolled people → store → correct / summarize / export.
+- ⚡ **Live captions (during the meeting)**: browser mic → VAD segmenting → live ASR + online speaker clustering & identity hints → automatic background offline refinement on stop.
+
+```mermaid
+flowchart LR
+  A["Browser Mic / Audio Upload"] --> B["VAD / Decode"]
+  B --> C["ASR (Qwen3 / FunASR / External HTTP ASR)"]
+  B --> D["Diarization (pyannote / Local 3D-Speaker Clustering)"]
+  C & D --> E["Turn & Word Alignment + Voice Matching (S-Norm + Multi-Engine Cache)"]
+  E --> F["SQLite Store · Correction · LLM/Local Minutes · Multi-Format Export"]
+```
 
 ## Core features
 
-- 🖥️ **Local-first**: on-device inference by default; runs offline after the initial model download (when LLM is off).
-- 👥 **Multi-speaker diarization**: upload/meeting mode uses pyannote community-1 to produce anonymous speaker turns.
-- 🧬 **Voice matching**: map anonymous `Spk_01` to enrolled people under strict thresholds; always manually correctable, **not identity authentication**. Voice samples can be enrolled via **file upload or in-browser recording**.
-- 📝 **Correctable minutes**: double-click to edit text, batch-reassign speakers, merge/split speakers, generate/edit summaries (LLM or local TextRank fallback).
+- 🖥️ **Local-first**: on-device inference by default; runs offline after initial model download (when LLM and external ASR are off).
+- 👥 **Token-free multi-speaker diarization**: prefers `pyannote community-1` when available and automatically falls back to local **3D-Speaker spectral clustering + temporal smoothing** (`local-clustering`) when `HF_TOKEN` is unset; automatically re-transcribes per speaker turn for ASR engines without word timestamps.
+- 🧬 **Voice matching & feedback loop**: caches embeddings per speaker engine (switching engines automatically backfills existing samples in the background without re-recording), applies S-Norm cross-device calibration, and auto-enrolls clean meeting slices upon manual confirmation. **Always correctable; not identity authentication.** Samples support **file upload or in-browser recording**.
+- 📝 **Correctable minutes**: custom dark audio player (click any transcript segment to seek), double-click editing, batch speaker reassignment/merging, summary generation (LLM or local TextRank fallback).
 - 📤 **Multi-format export**: Markdown / SRT / VTT / JSON.
-- 🔧 **Swappable engines**: ASR (Qwen3-ASR / SenseVoice / Paraformer) and speaker (CamPlus / ERes2Net / Wespeaker) switchable at runtime.
+- 🔧 **Swappable engines**: ASR (`Qwen3-ASR` / `SenseVoice` / `Paraformer` / `Paraformer Streaming` / **External OpenAI-compatible HTTP ASR**) and speaker (`CamPlus` / `ERes2NetV2` / `ResNet34`) switchable at runtime and configurable directly in Settings with encrypted local DB storage.
 
 ## Product boundary
 
-- Uploaded recordings drive post-meeting quality processing (diarization / minutes / export); live mode provides near-real-time captions during the meeting.
+- Uploaded recordings drive post-meeting quality processing (diarization / minutes / export); live mode provides near-real-time captions during the meeting and automatically queues offline refinement when recording stops.
 - Diarization creates anonymous speaker labels. Strict voice matches may display an enrolled person automatically, but this is not identity authentication and is always correctable.
-- Without pyannote, transcription can finish but remains anonymous and reports diarization as unavailable.
-- Data stays local by default and LLM features are off. Initial model downloads require network access.
+- When `HF_TOKEN` is unset, the app automatically falls back to local 3D-Speaker clustering for diarization; output remains anonymous only if both diarization and speaker engines are unavailable or disabled.
+- Data stays local by default and external LLM/ASR features are off. Initial model downloads require network access.
 - macOS MPS occasionally deadlocks; a load timeout (default 90s) falls back to CPU. The service is single-process (`WORKERS=1`) — do not raise it.
 - Public hosting and regulated medical or legal workflows are outside the supported scope.
 
-> **About the name**: live and upload are two entry points to the same meeting, both first-class. Multi-speaker diarization happens in upload mode; live mode identifies enrolled speakers via voiceprints and does not perform multi-speaker diarization.
+> **About the name**: live and upload are two entry points to the same meeting, both first-class. Live capture performs low-latency online clustering and identity hints, then automatically runs full-recording offline refinement (`pyannote` or local clustering) after recording stops.
 
 ## Screenshots
 
@@ -125,13 +134,13 @@ HF_TOKEN=
 LLM_ENABLED=false
 ```
 
-`ASR_ENGINE` can be `qwen3` / `sensevoice` / `paraformer` / `paraformer_streaming`; `SPEAKER_ENGINE` can be `campplus` / `eres2net` / `wespeaker`. See `.env.example` for the rest. To enable LLM features (summary / action items / minutes), see the [LLM setup guide](docs/LLM_SETUP.md).
+`ASR_ENGINE` can be `qwen3` / `sensevoice` / `paraformer` / `paraformer_streaming` / `external`; `SPEAKER_ENGINE` can be `campplus` / `eres2net` / `wespeaker`. See `.env.example` for the rest. **Both External HTTP ASR and LLM settings can be configured directly in the Settings UI and saved encrypted in the local SQLite database** (see the [LLM setup guide](docs/LLM_SETUP.md)).
 
 **When `HF_TOKEN` is needed** (leave empty otherwise):
 
-- ✅ You want **multi-speaker diarization** in uploaded meetings (pyannote community-1, a gated model) → required, and you must accept the terms on the HF model page.
-- ✅ You enable **word-level timestamps** (Qwen3-ForcedAligner) → recommended to avoid HF rate limits.
-- ❌ Only live captions / quick transcript / local voice matching → **not needed**.
+- ✅ Optional for `pyannote/speaker-diarization-community-1` diarization (requires accepting terms on Hugging Face); **leave empty to automatically use local 3D-Speaker spectral clustering without any token**.
+- ✅ Recommended if you enable **word-level timestamps** (Qwen3-ForcedAligner) to avoid HF rate limits.
+- ❌ Default local transcription / live captions / local clustering diarization / local voice matching → **not needed**.
 
 Use `HOST=0.0.0.0` and `DEPLOYMENT_MODE=lan` only when explicitly deploying to a LAN, and pair them with a strong random `JWT_SECRET` and trusted `ALLOWED_ORIGINS`. Cross-machine access also requires HTTPS (see "Cross-machine access" below).
 
@@ -169,7 +178,7 @@ Open `https://<host-IP>:8000`; accept the "not secure" warning on first visit.
 
 - Meeting audio: `data/media/` (uploaded originals, named by meeting id)
 - Person voice-sample audio: `data/media/voices/<person_id>/`
-- Transcripts, people, voice embeddings, settings, and an optional LLM API key: `data/matrix.db`
+- Transcripts, people, multi-engine voice embedding cache, settings, and encrypted external ASR / LLM API keys: `data/matrix.db`
 - Model cache: project-root `models/` by default (overridable via `MODELS_DIR`)
 - Optional public LLM: only sends transcript text when the user explicitly allows it
 

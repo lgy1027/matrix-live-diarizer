@@ -52,20 +52,9 @@ class FunASREngine:
 
     @staticmethod
     def _resolve_device(requested: str) -> str:
-        requested = (requested or "auto").lower()
-        if requested == "auto":
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    return "cuda:0"
-                if torch.backends.mps.is_available():
-                    return "mps"
-            except Exception:
-                pass
-            return "cpu"
-        if requested == "cuda":
-            return "cuda:0"
-        return requested
+        from engine.asr.common import resolve_torch_device
+
+        return resolve_torch_device(requested)
 
     def _load_model(self) -> None:
         # FunASR AutoModel 内部经 modelscope 下多个模型(SenseVoice + fsmn-vad +
@@ -318,21 +307,3 @@ class FunASREngine:
         if isinstance(value, np.generic):
             return value.item()
         return value
-
-    @staticmethod
-    def _extract_text(result: Any) -> str:
-        if not result:
-            return ""
-        if isinstance(result, str):
-            return result
-        if isinstance(result, dict):
-            return str(result.get("text", "") or "")
-        if isinstance(result, list):
-            parts = []
-            for item in result:
-                if isinstance(item, dict):
-                    parts.append(str(item.get("text", "") or ""))
-                else:
-                    parts.append(str(item or ""))
-            return "".join(parts)
-        return str(result)

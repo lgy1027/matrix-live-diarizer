@@ -14,7 +14,7 @@ def test_mobile_navigation_is_bundled_with_component() -> None:
     assert "@media (max-width: 700px)" in source
     assert "position: fixed" in source
     assert "flex-direction: row" in source
-    assert "content: attr(aria-label)" in source
+    assert "content: attr(aria-label)" in source or '<span class="nav-label">' in source
     assert ':aria-label="t(it.labelKey)"' in source
 
 

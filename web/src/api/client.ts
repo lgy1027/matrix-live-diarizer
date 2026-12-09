@@ -18,15 +18,23 @@ apiClient.interceptors.request.use((config) => {
   return config
 })
 
+let redirectingToLogin = false
+
 // 响应拦截: 401 → 跳 login
 apiClient.interceptors.response.use(
   (r) => r,
   (err: AxiosError) => {
-    if (err.response?.status === 401) {
+    const url = err.config?.url || ''
+    if (err.response?.status === 401 && !/\/v1\/auth\/login$/.test(url)) {
       const auth = useAuthStore()
       auth.clear()
-      const next = router.currentRoute.value.fullPath
-      router.push({ name: 'login', query: { next } })
+      if (!redirectingToLogin && router.currentRoute.value.name !== 'login') {
+        redirectingToLogin = true
+        const next = router.currentRoute.value.fullPath
+        router.push({ name: 'login', query: { next } }).finally(() => {
+          redirectingToLogin = false
+        })
+      }
     }
     return Promise.reject(err)
   },

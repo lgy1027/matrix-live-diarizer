@@ -38,7 +38,7 @@ const showChrome = computed(() => route.name !== 'login')
 <style>
 .app {
   display: grid;
-  grid-template-columns: 56px 1fr;
+  grid-template-columns: 68px 1fr;
   grid-template-rows: 1fr;
   height: 100vh;
 }

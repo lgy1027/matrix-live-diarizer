@@ -73,6 +73,37 @@ def _register_lifecycle_handlers(app: FastAPI, *, startup, shutdown) -> None:
     app.router.on_shutdown.append(shutdown)
 
 
+async def _warmup_runtime_models(runtime) -> None:
+    """Run a 1s dummy inference in the background to eliminate first-use CUDA cold start."""
+    import time
+    import numpy as np
+
+    if runtime is None or runtime.asr is None:
+        return
+    t0 = time.monotonic()
+    logger.info("[WARMUP] 开始后台预热 ASR 与声纹引擎...")
+    try:
+        from app.services.live_pipeline import _engine_device
+
+        asr_is_remote = runtime.asr is not None and _engine_device(runtime.asr) == "remote"
+        spk_is_remote = runtime.speaker is not None and _engine_device(runtime.speaker) == "remote"
+        if asr_is_remote and spk_is_remote:
+            logger.info("[WARMUP] 远程引擎跳过冷启动预热")
+            return
+        t_axis = np.arange(16000, dtype=np.float32) / 16000.0
+        dummy = (0.02 * np.sin(2.0 * np.pi * 220.0 * t_axis)).astype(np.float32)
+        async with runtime.inference.live():
+            if runtime.asr is not None and not asr_is_remote:
+                await runtime.asr.run_asr(dummy, use_preprocessing=False)
+            if runtime.speaker is not None and not spk_is_remote:
+                await asyncio.to_thread(runtime.speaker.extract_feat, dummy)
+        logger.info("[WARMUP] 引擎预热完成 (%.1fs)", time.monotonic() - t0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("[WARMUP] 预热跳过", exc_info=True)
+
+
 async def _shutdown_application(job_runner, runtime, app) -> None:
     """Stop background work before releasing process-local model resources."""
     # Older embedders may implement ``stop`` without a return value.  Only an
@@ -102,6 +133,9 @@ async def _shutdown_application(job_runner, runtime, app) -> None:
         # Closing model objects here would race that worker; process teardown is
         # the safe final resource reclamation path.
         logger.warning("[shutdown] 后台推理仍在运行，跳过显式模型卸载")
+    db = getattr(app.state, "db", None)
+    if db is not None and hasattr(db, "close_all"):
+        db.close_all()
 
 
 def _is_running_under_pytest() -> bool:
@@ -253,7 +287,11 @@ def _init_engines(app: FastAPI):
 
     from app.runtime import ApplicationRuntime
     from app.runtime import diagnose_audio_dependencies
-    runtime = ApplicationRuntime(asr_engine, spk_engine)
+    runtime = ApplicationRuntime(
+        asr_engine,
+        spk_engine,
+        offline_concurrency=config.audio.asr_offline_concurrency,
+    )
 
     dependency_report = diagnose_audio_dependencies()
     if dependency_report.compatible:
@@ -280,6 +318,8 @@ def _init_engines(app: FastAPI):
 
     app.state.db = db
     app.state.settings_repo = settings_repo
+    from engine.asr.external_http_engine import set_external_asr_settings_repo
+    set_external_asr_settings_repo(settings_repo)
     app.state.meeting_repo = meeting_repo
     app.state.job_repo = job_repo
     app.state.people_repo = people_repo
@@ -289,24 +329,38 @@ def _init_engines(app: FastAPI):
     app.state.auth_service = AuthService(db)
 
     app.state.runtime = runtime
+    app.state.ws_background_tasks = set()
     # people.py 注册声样时保留 spk_engine 作为兼容入口；其余推理统一由
     # runtime 管理。
     app.state.spk_engine = spk_engine
     app.state.config = config  # SPA 重构: 让 health.py 读 storage 配置
 
+    from app.services.event_bus import EventBus
     from app.services.meeting_processor import MeetingProcessor
     from app.services.job_runner import JobRunner
 
+    event_bus = EventBus()
+    app.state.event_bus = event_bus
     meeting_processor = MeetingProcessor(
         meeting_repo=meeting_repo,
         job_repo=job_repo,
         runtime=runtime,
         people_repo=people_repo,
+        event_bus=event_bus,
     )
     app.state.meeting_processor = meeting_processor
-    job_runner = JobRunner(job_repo, meeting_repo, meeting_processor)
+    job_runner = JobRunner(job_repo, meeting_repo, meeting_processor, event_bus=event_bus)
     app.state.job_runner = job_runner
     app.router.on_startup.append(_configure_event_loop)
+    if not _is_running_under_pytest():
+        async def _schedule_warmup() -> None:
+            task = asyncio.create_task(_warmup_runtime_models(runtime))
+            tasks = getattr(app.state, "ws_background_tasks", None)
+            if isinstance(tasks, set):
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+
+        app.router.on_startup.append(_schedule_warmup)
     _register_lifecycle_handlers(
         app,
         startup=job_runner.start,

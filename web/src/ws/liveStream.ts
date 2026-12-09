@@ -16,6 +16,7 @@ export type AsrMessage =
   | { type: 'meeting'; title: string; meeting_id: string }
   | { type: 'meeting_finalized'; meeting_id: string; job_id?: string; refinement_status: 'queued'|'ready'|'unavailable' }
   | { type: 'transcribing'; seq: number }
+  | { type: 'partial'; seq: number; text: string }
   | { speaker: 'SYSTEM'; text: string; time?: never; words?: never }
 
 export type WsState = 'idle' | 'connecting' | 'live' | 'disconnected' | 'auth-failed' | 'reconnecting'
@@ -23,6 +24,7 @@ export type WsState = 'idle' | 'connecting' | 'live' | 'disconnected' | 'auth-fa
 export interface LiveWsOpts {
   clientId: string
   token: string
+  initialTitle?: string
   onMessage: (m: AsrMessage) => void
   onState: (s: WsState) => void
   onClose?: (code: number) => void
@@ -63,6 +65,9 @@ export class LiveWs {
     this.ws.binaryType = 'arraybuffer'
     this.ws.onopen = () => {
       this.sendJson({ action: 'auth', token: this.opts.token })
+      if (this.opts.initialTitle?.trim()) {
+        this.sendJson({ action: 'rename', title: this.opts.initialTitle.trim() })
+      }
       this.opts.onState('live')
       if (this.reconnectAttempts > 0) {
         this.opts.onReconnected?.()
@@ -125,6 +130,10 @@ export class LiveWs {
     this.sendJson({ action: 'rename', title })
   }
 
+  sendStop() {
+    this.sendJson({ action: 'stop' })
+  }
+
   private sendJson(o: object) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(o))
@@ -135,8 +144,13 @@ export class LiveWs {
     this.intentionalClose = true
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.ws) {
-      this.ws.close(1000)
+      const sock = this.ws
       this.ws = null
+      sock.onopen = null
+      sock.onmessage = null
+      sock.onerror = null
+      sock.onclose = null
+      sock.close(1000)
     }
     this.opts.onState('idle')
   }

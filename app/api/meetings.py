@@ -1,11 +1,12 @@
 """Meeting list, detail, correction, audio, and deletion API."""
 import asyncio
 import logging
+import mimetypes
 import uuid
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
@@ -138,7 +139,7 @@ async def create_upload_meeting(
         if size == 0:
             raise HTTPException(status_code=400, detail="上传文件为空")
         try:
-            await asyncio.to_thread(
+            duration = await asyncio.to_thread(
                 validate_audio_file,
                 target,
                 max_duration_sec=config.audio.upload_max_duration,
@@ -151,6 +152,7 @@ async def create_upload_meeting(
             title=Path(filename).stem or "未命名会议",
             original_filename=filename,
             audio_path=str(target),
+            duration_sec=duration,
             processing_mode=mode,
             status="processing",
         )
@@ -276,7 +278,13 @@ def meeting_audio(meeting_id: str, request: Request):
     path = Path(meeting.get("audio_path") or "")
     if not path.is_file():
         raise HTTPException(status_code=404, detail="会议音频不可用")
-    return FileResponse(path, filename=meeting.get("original_filename") or path.name)
+    media_type, _ = mimetypes.guess_type(str(path))
+    return FileResponse(
+        path,
+        media_type=media_type or "audio/wav",
+        filename=meeting.get("original_filename") or path.name,
+        content_disposition_type="inline",
+    )
 
 
 @router.get("/{meeting_id}/export")
@@ -317,8 +325,8 @@ async def generate_meeting_note(
 ):
     if note_type not in {"summary", "minutes", "actions"}:
         raise HTTPException(status_code=400, detail="不支持的会议产出类型")
-    _require_mutable_meeting(request, meeting_id)
-    detail = request.app.state.meeting_repo.detail(meeting_id)
+    await asyncio.to_thread(_require_mutable_meeting, request, meeting_id)
+    detail = await asyncio.to_thread(request.app.state.meeting_repo.detail, meeting_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="会议不存在")
     segments = detail["segments"]
@@ -326,7 +334,7 @@ async def generate_meeting_note(
         raise HTTPException(status_code=409, detail="会议还没有可用文字")
     from app.api.llm import _get_gateway
 
-    gateway = _get_gateway(request)
+    gateway = await asyncio.to_thread(_get_gateway, request)
     operation = {
         "summary": "summarize",
         "actions": "action_items",
@@ -335,8 +343,12 @@ async def generate_meeting_note(
     # summarize:不显式传 max_words,由 _generate 按会议总时长自适应
     # (短~120/中~200/长~300/超长~400 字)。模板用 {max_words} 占位符渲染。
     content, source = await gateway._generate(operation, segments)
-    note = request.app.state.meeting_repo.save_note(
-        meeting_id, note_type, content, source
+    note = await asyncio.to_thread(
+        request.app.state.meeting_repo.save_note,
+        meeting_id,
+        note_type,
+        content,
+        source,
     )
     return note
 
@@ -387,6 +399,7 @@ def confirm_meeting_speaker(
     speaker_id: str,
     body: SpeakerConfirmation,
     request: Request,
+    background_tasks: BackgroundTasks,
 ):
     _require_mutable_meeting(request, meeting_id)
     try:
@@ -397,6 +410,24 @@ def confirm_meeting_speaker(
         raise HTTPException(status_code=404, detail="人物不存在") from exc
     if not updated:
         raise HTTPException(status_code=404, detail="会议说话人不存在")
+    if body.person_id:
+        runtime = getattr(request.app.state, "runtime", None)
+        speaker_engine = (
+            runtime.speaker if runtime is not None else getattr(request.app.state, "spk_engine", None)
+        )
+        people_repo = getattr(request.app.state, "people_repo", None)
+        if speaker_engine is not None and people_repo is not None:
+            from app.services.speaker_auto_enroll import auto_enroll_confirmed_speaker
+
+            background_tasks.add_task(
+                auto_enroll_confirmed_speaker,
+                request.app.state.meeting_repo,
+                people_repo,
+                speaker_engine,
+                meeting_id=meeting_id,
+                speaker_id=speaker_id,
+                person_id=body.person_id,
+            )
     return {"message": "说话人身份已确认"}
 
 

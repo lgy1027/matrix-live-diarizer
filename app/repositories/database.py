@@ -3,9 +3,10 @@ import sqlite3
 import logging
 from pathlib import Path
 from contextlib import contextmanager
+import threading
 
 logger = logging.getLogger("Matrix_DB")
-CURRENT_SCHEMA_VERSION = "4"
+CURRENT_SCHEMA_VERSION = "5"
 
 
 SCHEMA_SQL = """
@@ -13,7 +14,7 @@ CREATE TABLE IF NOT EXISTS product_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO product_meta(key, value) VALUES ('schema_version', '4');
+INSERT OR IGNORE INTO product_meta(key, value) VALUES ('schema_version', '5');
 
 CREATE TABLE IF NOT EXISTS meetings (
     id                TEXT PRIMARY KEY,
@@ -39,6 +40,8 @@ CREATE TABLE IF NOT EXISTS meetings (
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_status_created
     ON meetings(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_meetings_created
+    ON meetings(created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS processing_jobs (
     id               TEXT PRIMARY KEY,
@@ -57,8 +60,29 @@ CREATE TABLE IF NOT EXISTS processing_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created
     ON processing_jobs(status, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim
+    ON processing_jobs(status, cancel_requested, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_jobs_meeting
     ON processing_jobs(meeting_id);
+
+CREATE TABLE IF NOT EXISTS processing_job_chunks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id        TEXT NOT NULL REFERENCES processing_jobs(id) ON DELETE CASCADE,
+    chunk_index   INTEGER NOT NULL,
+    start_sec     REAL NOT NULL,
+    end_sec       REAL NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'queued'
+                  CHECK(status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    result_json   TEXT,
+    error_message TEXT,
+    started_at    TIMESTAMP,
+    finished_at   TIMESTAMP,
+    updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(job_id, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS idx_job_chunks_status
+    ON processing_job_chunks(job_id, status, chunk_index);
 
 CREATE TABLE IF NOT EXISTS people (
     id         TEXT PRIMARY KEY,
@@ -86,6 +110,17 @@ CREATE INDEX IF NOT EXISTS idx_voice_samples_person ON voice_samples(person_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_samples_person_audio
     ON voice_samples(person_id, audio_sha256) WHERE audio_sha256 IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS voice_sample_embeddings (
+    sample_id     TEXT NOT NULL REFERENCES voice_samples(id) ON DELETE CASCADE,
+    model_id      TEXT NOT NULL,
+    embedding_dim INTEGER NOT NULL,
+    embedding     BLOB NOT NULL,
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (sample_id, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_voice_sample_embeddings_model
+    ON voice_sample_embeddings(model_id, embedding_dim);
+
 CREATE TABLE IF NOT EXISTS meeting_speakers (
     id               TEXT PRIMARY KEY,
     meeting_id       TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
@@ -102,6 +137,8 @@ CREATE TABLE IF NOT EXISTS meeting_speakers (
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_speakers_meeting
     ON meeting_speakers(meeting_id);
+CREATE INDEX IF NOT EXISTS idx_meeting_speakers_person
+    ON meeting_speakers(person_id);
 
 CREATE TABLE IF NOT EXISTS transcript_segments (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,6 +157,8 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_segments_meeting
     ON transcript_segments(meeting_id, segment_index);
+CREATE INDEX IF NOT EXISTS idx_transcript_segments_speaker
+    ON transcript_segments(meeting_speaker_id);
 
 -- FTS5 trigram 全文搜索(contentless,外链 transcript_segments)
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_segments_fts
@@ -175,6 +214,11 @@ class Database:
     def __init__(self, db_path: str, *, create_default_admin: bool = True):
         self.db_path = db_path
         self.create_default_admin = create_default_admin
+        self._schema_initialized = False
+        self._schema_lock = threading.Lock()
+        self._local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._connections: list[sqlite3.Connection] = []
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
 
     def init_schema(self) -> None:
@@ -192,6 +236,7 @@ class Database:
             if self.create_default_admin:
                 self._ensure_default_admin(conn)
             conn.commit()
+            self._schema_initialized = True
 
     def _upgrade_alpha_schema(self, conn: sqlite3.Connection) -> None:
         """Apply the one supported pre-release schema upgrade in place.
@@ -209,7 +254,7 @@ class Database:
         row = conn.execute(
             "SELECT value FROM product_meta WHERE key = 'schema_version'"
         ).fetchone()
-        if row is None or row[0] not in {"1", "2", "3"}:
+        if row is None or row[0] not in {"1", "2", "3", "4"}:
             return
         meeting_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meetings'"
@@ -383,27 +428,59 @@ class Database:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.commit()
 
+    def close_all(self) -> None:
+        """Close all pooled connections across threads (shutdown / cleanup)."""
+        with self._pool_lock:
+            conns = list(self._connections)
+            self._connections.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local = threading.local()
+
+    def _open_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        if not self._schema_initialized:
+            with self._schema_lock:
+                if not self._schema_initialized:
+                    cur = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='product_meta'"
+                    )
+                    if cur.fetchone() is None:
+                        self._init_schema_on_conn(conn)
+                    self._schema_initialized = True
+        with self._pool_lock:
+            self._connections.append(conn)
+        return conn
+
     @contextmanager
     def connect(self):
-        """获取连接,启用 Row 工厂 + busy_timeout
-
-        busy_timeout 5s: SQLite 在"database is locked"时会自动等
-        5 秒重试,而不是立即抛错。配合 WAL 模式对并发 WebSocket
-        + upload 同时写库友好。
-
-        自动初始化:空数据库第一次连接时创建产品 schema。
-        """
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        """获取线程局部复用连接,启用 Row 工厂 + busy_timeout。"""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                if conn.in_transaction:
+                    pass
+            except sqlite3.ProgrammingError:
+                conn = None
+        if conn is None:
+            conn = self._open_connection()
+            self._local.conn = conn
+        depth = getattr(self._local, "depth", 0)
+        self._local.depth = depth + 1
         try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=5000")
-            # 兜底:检查产品根表是否存在,没有就建。
-            cur = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='product_meta'"
-            )
-            if cur.fetchone() is None:
-                self._init_schema_on_conn(conn)
             yield conn
         finally:
-            conn.close()
+            self._local.depth = depth
+            if depth == 0:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass

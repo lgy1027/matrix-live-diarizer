@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { uploadMeeting } from '../api/product'
+import { listMeetings, uploadMeeting, type Meeting } from '../api/product'
+import { fmtClock, fmtDate } from '../utils/format'
 
 const router = useRouter()
 const { t } = useI18n()
@@ -13,6 +14,7 @@ const busy = ref(false)
 const progress = ref(0)
 const error = ref('')
 const dragging = ref(false)
+const recent = ref<Meeting[]>([])
 
 function choose(next?: File | null) {
   if (!next) return
@@ -34,6 +36,14 @@ async function submit() {
     busy.value = false
   }
 }
+
+onMounted(async () => {
+  try {
+    recent.value = (await listMeetings({ limit: 5 })).items
+  } catch {
+    recent.value = []
+  }
+})
 </script>
 
 <template>
@@ -46,7 +56,6 @@ async function submit() {
 
     <div class="entry-grid">
       <section class="entry upload-entry" :class="{ dragging, chosen: file }">
-        <div class="entry-index">01 / FILE</div>
         <button
           class="file-target"
           type="button"
@@ -79,7 +88,6 @@ async function submit() {
       </section>
 
       <button class="entry live-entry" type="button" @click="router.push({ name: 'live' })">
-        <span class="entry-index">02 / LIVE</span>
         <span class="live-mark"><i /></span>
         <span class="entry-copy"><b>{{ t('product.home.live') }}</b><small>{{ t('product.home.liveHint') }}</small></span>
         <span class="arrow">→</span>
@@ -87,10 +95,77 @@ async function submit() {
     </div>
 
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <footer><span>LOCAL-FIRST</span>{{ t('product.home.tip') }}</footer>
+
+    <section v-if="recent.length" class="recent-section">
+      <div class="recent-head">
+        <h2>{{ t('view.live.recent') }}</h2>
+        <button type="button" class="view-all" @click="router.push({ name: 'meetings' })">
+          {{ t('product.meetings.title') }} →
+        </button>
+      </div>
+      <div class="recent-list">
+        <button
+          v-for="m in recent"
+          :key="m.id"
+          type="button"
+          class="recent-item"
+          @click="router.push({ name: 'meeting-detail', params: { id: m.id } })"
+        >
+          <span class="status" :class="m.status">{{ t(`product.meeting.status.${m.status}`) }}</span>
+          <strong class="title">{{ m.title }}</strong>
+          <span class="meta">{{ fmtClock(m.duration_sec || 0) }} · {{ fmtDate(m.created_at) }}</span>
+          <span class="go">→</span>
+        </button>
+      </div>
+    </section>
   </section>
 </template>
 
 <style scoped>
-.home{max-width:1180px;padding-top:clamp(44px,8vh,96px)}.hero{max-width:880px}.hero h1{font:500 clamp(42px,6vw,78px)/1.02 var(--serif);letter-spacing:-.035em;margin:18px 0 22px}.hero p{font-size:17px;color:var(--text-2);max-width:680px;line-height:1.7}.entry-grid{display:grid;grid-template-columns:1.25fr .75fr;gap:16px;margin-top:48px}.entry{position:relative;min-height:260px;border:1px solid var(--border);background:var(--ink-2);border-radius:14px;overflow:hidden}.entry-index{position:absolute;top:20px;left:22px;color:var(--text-3);font:10px var(--mono);letter-spacing:.12em}.file-target{width:100%;min-height:258px;padding:58px 26px 28px;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end;text-align:left}.entry-icon{margin-bottom:auto;color:var(--amber);font:36px/1 var(--mono)}.entry b{font-size:20px;max-width:100%;overflow-wrap:anywhere}.entry small{display:block;color:var(--text-3);margin-top:7px}.upload-entry{transition:border-color .2s,background .2s}.upload-entry:hover,.upload-entry.dragging{border-color:var(--amber);background:linear-gradient(145deg,var(--ink-2),var(--amber-soft))}.upload-entry.chosen{min-height:360px}.upload-options{padding:0 22px 22px;display:grid;grid-template-columns:1fr 1fr auto;gap:10px}.upload-options label{display:flex;gap:9px;padding:12px;border:1px solid var(--border);border-radius:8px;cursor:pointer}.upload-options label.active{border-color:rgba(255,107,53,.6);background:var(--amber-soft)}.upload-options label input{accent-color:var(--amber);margin-top:3px}.upload-options label span{min-width:0}.upload-options label b{font-size:13px}.upload-options label small{font-size:11px;line-height:1.35}.progress{grid-column:1/-1;height:3px;background:var(--ink-4);border-radius:3px;overflow:hidden}.progress i{display:block;height:100%;background:var(--amber)}.live-entry{display:flex;flex-direction:column;align-items:flex-start;padding:58px 26px 28px;text-align:left;transition:border-color .2s,transform .2s}.live-entry:hover{border-color:var(--amber);transform:translateY(-2px)}.live-mark{width:62px;height:62px;border:1px solid rgba(255,107,53,.45);border-radius:50%;display:grid;place-items:center;margin-bottom:auto;box-shadow:0 0 0 12px rgba(255,107,53,.05)}.live-mark i{width:18px;height:18px;border-radius:50%;background:var(--amber);box-shadow:0 0 20px rgba(255,107,53,.75)}.entry-copy{display:block}.arrow{position:absolute;right:24px;bottom:30px;color:var(--amber);font-size:24px}.error{color:var(--red);margin-top:14px}footer{display:flex;gap:14px;margin-top:30px;color:var(--text-3);font:10px/1.6 var(--mono)}footer span{color:var(--teal)}.sr-only{position:absolute;width:1px;height:1px;clip:rect(0,0,0,0);overflow:hidden}.primary-action:disabled{opacity:.55;cursor:wait}@media(max-width:800px){.entry-grid{grid-template-columns:1fr}.entry{min-height:220px}.file-target{min-height:220px}.upload-options{grid-template-columns:1fr}.progress{grid-column:1}.live-entry{min-height:220px}.hero h1{font-size:44px}footer{flex-direction:column;gap:4px}}
+.home{max-width:1100px;padding-top:32px}
+.hero{max-width:720px}
+.hero h1{font:500 clamp(28px,3.6vw,42px)/1.12 var(--serif);letter-spacing:-.025em;margin:10px 0 12px}
+.hero p{font-size:14px;color:var(--text-2);max-width:600px;line-height:1.6}
+.entry-grid{display:grid;grid-template-columns:1.25fr .75fr;gap:14px;margin-top:28px}
+.entry{position:relative;min-height:200px;border:1px solid var(--border);background:var(--ink-2);border-radius:12px;overflow:hidden}
+.file-target{width:100%;min-height:198px;padding:28px 24px;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end;text-align:left}
+.entry-icon{margin-bottom:auto;color:var(--amber);font:30px/1 var(--mono)}
+.entry b{font-size:18px;max-width:100%;overflow-wrap:anywhere}
+.entry small{display:block;color:var(--text-3);margin-top:6px;font-size:12px}
+.upload-entry{transition:border-color .2s,background .2s}
+.upload-entry:hover,.upload-entry.dragging{border-color:var(--amber);background:linear-gradient(145deg,var(--ink-2),var(--amber-soft))}
+.upload-entry.chosen{min-height:300px}
+.upload-options{padding:0 22px 22px;display:grid;grid-template-columns:1fr 1fr auto;gap:10px}
+.upload-options label{display:flex;gap:9px;padding:11px;border:1px solid var(--border);border-radius:8px;cursor:pointer}
+.upload-options label.active{border-color:rgba(255,107,53,.6);background:var(--amber-soft)}
+.upload-options label input{accent-color:var(--amber);margin-top:3px}
+.upload-options label span{min-width:0}
+.upload-options label b{font-size:13px}
+.upload-options label small{font-size:11px;line-height:1.35}
+.progress{grid-column:1/-1;height:3px;background:var(--ink-4);border-radius:3px;overflow:hidden}
+.progress i{display:block;height:100%;background:var(--amber)}
+.live-entry{display:flex;flex-direction:column;align-items:flex-start;padding:28px 24px;text-align:left;transition:border-color .2s,transform .2s}
+.live-entry:hover{border-color:var(--amber);transform:translateY(-2px)}
+.live-mark{width:52px;height:52px;border:1px solid rgba(255,107,53,.45);border-radius:50%;display:grid;place-items:center;margin-bottom:auto;box-shadow:0 0 0 10px rgba(255,107,53,.05)}
+.live-mark i{width:15px;height:15px;border-radius:50%;background:var(--amber);box-shadow:0 0 18px rgba(255,107,53,.75)}
+.entry-copy{display:block}
+.arrow{position:absolute;right:22px;bottom:24px;color:var(--amber);font-size:20px}
+.error{color:var(--red);margin-top:14px}
+.recent-section{margin-top:32px}
+.recent-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.recent-head h2{font:12px var(--mono);color:var(--text-3);text-transform:uppercase;letter-spacing:.08em}
+.view-all{font:11px var(--mono);color:var(--amber)}
+.recent-list{display:grid;gap:6px}
+.recent-item{display:grid;grid-template-columns:72px 1fr auto auto;align-items:center;gap:14px;padding:12px 16px;background:var(--ink-2);border:1px solid var(--border-soft);border-radius:8px;text-align:left;transition:border-color .15s,background .15s}
+.recent-item:hover{border-color:var(--border);background:var(--ink-3)}
+.recent-item .status{font:9px var(--mono);text-transform:uppercase;color:var(--text-3)}
+.recent-item .status.ready{color:var(--green)}
+.recent-item .status.processing{color:var(--teal)}
+.recent-item .status.failed{color:var(--red)}
+.recent-item .title{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recent-item .meta{font:10px var(--mono);color:var(--text-3)}
+.recent-item .go{color:var(--amber)}
+.sr-only{position:absolute;width:1px;height:1px;clip:rect(0,0,0,0);overflow:hidden}
+.primary-action:disabled{opacity:.55;cursor:wait}
+@media(max-width:800px){.entry-grid{grid-template-columns:1fr}.entry,.file-target,.live-entry{min-height:170px}.upload-options{grid-template-columns:1fr}.progress{grid-column:1}.recent-item{grid-template-columns:60px 1fr auto}.recent-item .meta{display:none}}
 </style>

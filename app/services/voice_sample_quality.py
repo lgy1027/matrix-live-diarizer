@@ -84,3 +84,68 @@ def assess_voice_sample(audio: np.ndarray, sample_rate: int) -> VoiceSampleAsses
         clipping_ratio=round(clipping_ratio, 6),
         noise_like=noise_like,
     )
+
+
+def detect_multi_speaker_contamination(
+    audio: np.ndarray,
+    sample_rate: int,
+    extract_batch_fn,
+    *,
+    min_pairwise_similarity: float = 0.25,
+) -> tuple[bool, float]:
+    """Detect whether an enrollment clip contains multiple distinct speakers."""
+    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if sample_rate <= 0 or samples.size < int(3.0 * sample_rate) or extract_batch_fn is None:
+        return False, 1.0
+    win_len = int(1.5 * sample_rate)
+    hop_len = int(0.75 * sample_rate)
+    raw_windows: list[tuple[np.ndarray, float]] = []
+    pos = 0
+    while pos + win_len <= samples.size and len(raw_windows) < 12:
+        seg = samples[pos : pos + win_len]
+        seg_rms = float(np.sqrt(np.mean(np.square(seg, dtype=np.float64))))
+        raw_windows.append((seg, seg_rms))
+        pos += hop_len
+    if len(raw_windows) < 3:
+        return False, 1.0
+    peak_rms = max(r for _, r in raw_windows)
+    # 过滤静默、换气和纯环境底噪窗口，只保留相对主说话人能量足够明显的片段
+    energy_floor = max(0.012, peak_rms * 0.20)
+    frame_len = max(1, int(0.02 * sample_rate))
+    chunks: list[np.ndarray] = []
+    for seg, seg_rms in raw_windows:
+        if seg_rms < energy_floor:
+            continue
+        usable = (seg.size // frame_len) * frame_len
+        if usable >= frame_len:
+            frames = seg[:usable].reshape(-1, frame_len)
+            frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+            active_ratio = float(np.mean(frame_rms >= energy_floor * 0.6))
+            if active_ratio < 0.35:
+                continue
+        chunks.append(seg)
+        if len(chunks) >= 8:
+            break
+    if len(chunks) < 3:
+        return False, 1.0
+    raw = extract_batch_fn(chunks)
+    vecs: list[np.ndarray] = []
+    for item in raw:
+        emb = item[0] if isinstance(item, tuple) else item
+        if emb is None:
+            continue
+        v = np.asarray(emb, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(v))
+        if np.isfinite(v).all() and norm > 1e-6:
+            vecs.append(v / norm)
+    if len(vecs) < 3:
+        return False, 1.0
+    mat = np.stack(vecs)
+    sim = mat @ mat.T
+    # 以与其他片段整体最一致的片段作为主说话人锚点，避免单次偶发停顿/杂音误判
+    anchor = int(np.argmax(np.sum(sim, axis=1)))
+    anchor_sims = sim[anchor]
+    min_sim = float(np.min(anchor_sims))
+    offending = int(np.sum(anchor_sims < min_pairwise_similarity))
+    required_offending = 2 if len(vecs) >= 4 else 1
+    return offending >= required_offending and min_sim < min_pairwise_similarity, min_sim

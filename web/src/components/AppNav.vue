@@ -7,9 +7,10 @@ const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
 const items = [
-  { name: 'home', icon: 'home', labelKey: 'product.nav.home' },
-  { name: 'meetings', icon: 'lib', labelKey: 'product.nav.meetings' },
-  { name: 'people', icon: 'voice', labelKey: 'product.nav.people' },
+  { name: 'home', icon: 'home', labelKey: 'product.nav.home', shortKey: 'nav.short.home' },
+  { name: 'live', icon: 'live', labelKey: 'nav.live', shortKey: 'nav.short.live' },
+  { name: 'meetings', icon: 'lib', labelKey: 'product.nav.meetings', shortKey: 'nav.short.meetings' },
+  { name: 'people', icon: 'voice', labelKey: 'product.nav.people', shortKey: 'nav.short.people' },
 ] as const
 const activeName = computed(() => route.name === 'meeting-detail' ? 'meetings' : route.name)
 
@@ -39,6 +40,10 @@ function go(name: string) {
       <svg v-if="it.icon === 'home'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M3 11 12 3l9 8v9a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z" />
       </svg>
+      <svg v-else-if="it.icon === 'live'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
+        <path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8" />
+      </svg>
       <svg v-else-if="it.icon === 'lib'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
         <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
@@ -48,6 +53,7 @@ function go(name: string) {
         <circle cx="9" cy="7" r="4" />
         <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
       </svg>
+      <span class="nav-label">{{ t(it.shortKey) }}</span>
     </button>
     <div class="spacer" />
     <button
@@ -62,6 +68,7 @@ function go(name: string) {
         <circle cx="12" cy="12" r="3" />
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
       </svg>
+      <span class="nav-label">{{ t('nav.short.settings') }}</span>
     </button>
   </aside>
 </template>
@@ -87,10 +94,13 @@ function go(name: string) {
 }
 .brand svg { width: 100%; height: 100%; }
 .nav-item {
-  width: 36px;
-  height: 36px;
-  display: grid;
-  place-items: center;
+  width: 54px;
+  padding: 7px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
   border-radius: 8px;
   color: var(--text-3);
   position: relative;
@@ -98,6 +108,14 @@ function go(name: string) {
   background: transparent;
   border: none;
   cursor: pointer;
+}
+.nav-label {
+  font-size: 10px;
+  line-height: 1.1;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .nav-item:hover { color: var(--text); background: var(--ink-3); }
 .nav-item.active { color: var(--amber); }
@@ -139,13 +157,6 @@ function go(name: string) {
     gap: 2px;
     border-radius: 0;
     font-size: 9px;
-  }
-  .nav-item::after {
-    content: attr(aria-label);
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .nav-item.active::before {
     left: 50%;

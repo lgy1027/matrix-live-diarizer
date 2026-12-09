@@ -138,6 +138,13 @@ class PeopleRepository:
                         quality_score, audio_sha256,
                     ),
                 )
+                if embedding is not None and persisted_model_id and embedding_dim:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO voice_sample_embeddings
+                           (sample_id, model_id, embedding_dim, embedding)
+                           VALUES (?, ?, ?, ?)""",
+                        (sample_id, persisted_model_id, int(embedding_dim), embedding),
+                    )
                 conn.commit()
             except sqlite3.IntegrityError as exc:
                 if (
@@ -203,18 +210,96 @@ class PeopleRepository:
             logger.warning("[people] 删除声样文件失败 %s: %s", row["audio_path"], exc)
         return cursor.rowcount > 0
 
+    def upsert_sample_embedding(
+        self,
+        sample_id: str,
+        *,
+        model_id: str,
+        embedding_dim: int,
+        embedding: bytes,
+    ) -> None:
+        with self.db.connect() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO voice_sample_embeddings
+                   (sample_id, model_id, embedding_dim, embedding)
+                   VALUES (?, ?, ?, ?)""",
+                (sample_id, model_id, int(embedding_dim), embedding),
+            )
+            conn.commit()
+
+    def samples_missing_embedding(self, model_id: str) -> list[dict]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """SELECT vs.id, vs.person_id, vs.audio_path, vs.model_name, vs.embedding_dim
+                   FROM voice_samples vs
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM voice_sample_embeddings vse
+                       WHERE vse.sample_id = vs.id AND vse.model_id = ?
+                   )""",
+                (model_id,),
+            ).fetchall()
+        missing: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            legacy_id = resolve_embedding_model_id(
+                item.get("model_name"), item.get("embedding_dim")
+            )
+            if legacy_id == model_id:
+                continue
+            missing.append(item)
+        return missing
+
+    def count_strong_samples(
+        self,
+        person_id: str,
+        model_id: str,
+        *,
+        min_quality: float = 0.6,
+        min_speech_sec: float = 3.0,
+    ) -> int:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """SELECT vs.id, vs.model_name, vs.embedding_dim,
+                          vs.quality_score, vs.effective_speech_sec,
+                          vse.model_id AS cached_model_id
+                   FROM voice_samples vs
+                   LEFT JOIN voice_sample_embeddings vse
+                     ON vse.sample_id = vs.id AND vse.model_id = ?
+                   WHERE vs.person_id = ?""",
+                (model_id, person_id),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            item = dict(row)
+            if float(item.get("quality_score") or 0.0) < min_quality:
+                continue
+            if float(item.get("effective_speech_sec") or 0.0) < min_speech_sec:
+                continue
+            resolved = item.get("cached_model_id") or resolve_embedding_model_id(
+                item.get("model_name"), item.get("embedding_dim")
+            )
+            if resolved == model_id:
+                count += 1
+        return count
+
     def matching_samples(self, model_name: str, embedding_dim: int) -> list[dict]:
         requested_model_id = resolve_embedding_model_id(model_name, embedding_dim)
         if requested_model_id is None:
             return []
         with self.db.connect() as conn:
             rows = conn.execute(
-                """SELECT vs.person_id, p.name, vs.embedding, vs.embedding_dim,
-                          vs.model_name, vs.quality_score, vs.duration_sec,
-                          vs.effective_speech_sec
-                   FROM voice_samples vs JOIN people p ON p.id = vs.person_id
-                   WHERE vs.embedding IS NOT NULL AND vs.embedding_dim = ?""",
-                (embedding_dim,),
+                """SELECT vs.id AS sample_id, vs.person_id, p.name,
+                          COALESCE(vse.embedding, vs.embedding) AS embedding,
+                          COALESCE(vse.embedding_dim, vs.embedding_dim) AS embedding_dim,
+                          COALESCE(vse.model_id, vs.model_name) AS model_name,
+                          vs.quality_score, vs.duration_sec, vs.effective_speech_sec
+                   FROM voice_samples vs
+                   JOIN people p ON p.id = vs.person_id
+                   LEFT JOIN voice_sample_embeddings vse
+                     ON vse.sample_id = vs.id AND vse.model_id = ?
+                   WHERE COALESCE(vse.embedding, vs.embedding) IS NOT NULL
+                     AND COALESCE(vse.embedding_dim, vs.embedding_dim) = ?""",
+                (requested_model_id, embedding_dim),
             ).fetchall()
         compatible = []
         for row in rows:

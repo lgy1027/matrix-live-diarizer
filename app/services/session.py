@@ -1,5 +1,4 @@
 """会话上下文管理器"""
-import numpy as np
 from app.constants import PUNCTUATION_CHARS
 
 
@@ -8,7 +7,6 @@ class SessionContext:
     
     def __init__(self, client_id: str):
         self.client_id = client_id
-        self.audio_buffer = np.array([], dtype=np.float32)
         self.last_full_text = ""
         self.last_output_text = ""  # 上次实际输出的文本
 

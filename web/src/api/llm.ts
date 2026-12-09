@@ -41,6 +41,7 @@ export interface LlmSettings {
 
 export interface LlmSettingsPayload extends LlmSettings {
   api_key?: string | null
+  clear_api_key?: boolean
 }
 
 export async function getLlmSettings() {
@@ -52,6 +53,19 @@ export async function saveLlmSettings(data: LlmSettingsPayload) {
     url: '/v1/llm/settings',
     method: 'PUT',
     data,
+  })
+}
+
+export async function fetchLlmModels(data?: {
+  endpoint?: string
+  api_key?: string
+  allow_public?: boolean
+  mock?: boolean
+}) {
+  return call<{ models: string[] }>({
+    url: '/v1/llm/models',
+    method: 'POST',
+    data: data || {},
   })
 }
 

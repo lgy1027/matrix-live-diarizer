@@ -68,7 +68,8 @@ def readiness_check(request: Request):
             logger.warning("readiness media failed: %s", exc)
     else:
         # 保持独立 router 测试和嵌入使用兼容；正式 app 总会注入路径。
-        checks["database"] = database is None
+        if database is None:
+            checks["database"] = True
         checks["media"] = True
         checks["disk"] = True
     ready = all(checks.values())

@@ -12,6 +12,25 @@ class SettingsRepository:
             ).fetchone()
         return row["value"] if row else None
 
+    def get_many(self, keys: list[str]) -> dict[str, str]:
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                keys,
+            ).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    def get_by_prefix(self, prefix: str) -> dict[str, str]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\'",
+                (prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",),
+            ).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
     def set(self, key: str, value: str) -> None:
         with self.db.connect() as conn:
             conn.execute(

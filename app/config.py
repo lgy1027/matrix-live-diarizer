@@ -105,11 +105,12 @@ class AudioConfig:
     heartbeat_timeout: int = 30
     # 缓冲
     max_buffer_seconds: int = 10
-    max_segment_seconds: int = 5
+    max_segment_seconds: int = 4
     # 上传
     upload_max_duration: int = 3600     # 1小时
-    upload_chunk_duration: int = 30     # 30秒分段
+    upload_chunk_duration: int = 90     # 目标90秒分段，减少长音频推理调用次数
     upload_overlap_duration: float = 1.0
+    asr_offline_concurrency: int = 2    # 长音频 ASR 并发片段数
     upload_max_file_size: int = 500 * 1024 * 1024  # 500MB 单文件大小上限
     # ASR 设备：auto | cpu | mps | cuda
     # auto 优先 mps，加载超时后回退 cpu
@@ -139,10 +140,11 @@ class AudioConfig:
             heartbeat_interval=get_env_int("HEARTBEAT_INTERVAL", 10),
             heartbeat_timeout=get_env_int("HEARTBEAT_TIMEOUT", 30),
             max_buffer_seconds=get_env_int("AUDIO_MAX_BUFFER_SECONDS", 10),
-            max_segment_seconds=get_env_int("AUDIO_MAX_SEGMENT_SECONDS", 5),
+            max_segment_seconds=get_env_int("AUDIO_MAX_SEGMENT_SECONDS", 4),
             upload_max_duration=get_env_int("UPLOAD_MAX_DURATION", 3600),
-            upload_chunk_duration=get_env_int("UPLOAD_CHUNK_DURATION", 30),
+            upload_chunk_duration=get_env_int("UPLOAD_CHUNK_DURATION", 90),
             upload_overlap_duration=get_env_float("UPLOAD_OVERLAP_DURATION", 1.0),
+            asr_offline_concurrency=max(1, get_env_int("ASR_OFFLINE_CONCURRENCY", 2)),
             upload_max_file_size=_upload_max_file_size(),
             asr_engine=get_env_str("ASR_ENGINE", "qwen3").lower(),
             asr_device=get_env_str("ASR_DEVICE", "auto").lower(),
@@ -172,21 +174,21 @@ class SpeakerConfig:
     """声纹引擎: campplus / eres2net / wespeaker"""
     engine_type: str = "campplus"
     # Legacy fallback kept for integrations that have not selected an engine.
-    person_match_threshold: float = 0.78
+    person_match_threshold: float = 0.55
     person_match_margin: float = 0.03
-    campplus_match_threshold: float = 0.78
+    campplus_match_threshold: float = 0.55
     campplus_match_margin: float = 0.03
-    eres2net_match_threshold: float = 0.78
+    eres2net_match_threshold: float = 0.55
     eres2net_match_margin: float = 0.03
-    wespeaker_match_threshold: float = 0.78
+    wespeaker_match_threshold: float = 0.55
     wespeaker_match_margin: float = 0.03
-    person_auto_match_threshold: float = 0.88
+    person_auto_match_threshold: float = 0.68
     person_auto_match_margin: float = 0.08
-    campplus_auto_match_threshold: float = 0.88
+    campplus_auto_match_threshold: float = 0.68
     campplus_auto_match_margin: float = 0.08
-    eres2net_auto_match_threshold: float = 0.88
+    eres2net_auto_match_threshold: float = 0.68
     eres2net_auto_match_margin: float = 0.08
-    wespeaker_auto_match_threshold: float = 0.88
+    wespeaker_auto_match_threshold: float = 0.68
     wespeaker_auto_match_margin: float = 0.08
     diarization_device: str = "auto"
 
@@ -239,9 +241,9 @@ class SpeakerConfig:
                 "无效 PYANNOTE_DEVICE=%r，回退 auto", diarization_device
             )
             diarization_device = "auto"
-        fallback_threshold = get_env_float("PERSON_MATCH_THRESHOLD", 0.78)
+        fallback_threshold = get_env_float("PERSON_MATCH_THRESHOLD", 0.55)
         fallback_margin = get_env_float("PERSON_MATCH_MARGIN", 0.03)
-        fallback_auto_threshold = get_env_float("PERSON_AUTO_MATCH_THRESHOLD", 0.88)
+        fallback_auto_threshold = get_env_float("PERSON_AUTO_MATCH_THRESHOLD", 0.68)
         fallback_auto_margin = get_env_float("PERSON_AUTO_MATCH_MARGIN", 0.08)
         return cls(
             engine_type=get_env_str("SPEAKER_ENGINE", "campplus").lower(),

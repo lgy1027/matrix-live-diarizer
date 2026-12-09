@@ -135,6 +135,7 @@ class LLMGateway:
         很多 OpenAI 兼容 endpoint(尤其第三方中转)不开放 /models,只暴露 /chat/completions。
         这里发一个 max_tokens=1 的请求,401/403/404 都判为不可用,200 判为可用。
         """
+        self.last_probe_error: Optional[str] = None
         url = f"{self.config.endpoint.rstrip('/')}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
@@ -147,11 +148,33 @@ class LLMGateway:
         }
         try:
             resp = await self._post_with_dns_guard(
-                url, payload=payload, headers=headers, timeout=5.0
+                url,
+                payload=payload,
+                headers=headers,
+                timeout=min(15.0, float(self.config.timeout_sec)),
             )
-            return resp.status_code == 200
+            if resp.status_code == 200:
+                return True
+            detail = ""
+            try:
+                body = resp.json()
+                if isinstance(body, dict):
+                    err = body.get("error")
+                    if isinstance(err, dict):
+                        detail = str(err.get("message") or err.get("code") or "")
+                    elif isinstance(err, str):
+                        detail = err
+                    if not detail:
+                        detail = str(body.get("message") or body.get("detail") or "")
+            except Exception:
+                detail = (resp.text or "").strip()[:160]
+            self.last_probe_error = (
+                f"HTTP {resp.status_code}: {detail}" if detail else f"HTTP {resp.status_code}"
+            )
+            return False
         except Exception as e:
             logger.info(f"[LLM] 探测失败: {e}")
+            self.last_probe_error = str(e)
             return False
 
     async def summarize(self, segments: list[dict], max_words: int = 200) -> Optional[str]:
@@ -451,8 +474,8 @@ class LLMGateway:
         loop, and the context manager always restores the socket function.
         """
         # 先做 rebinding 校验(可能抛 EndpointSecurityError → 调用方降级)
-        self._assert_no_dns_rebind()
-        pinned_ip = self._resolve_pinned_ip(url)
+        await asyncio.to_thread(self._assert_no_dns_rebind)
+        pinned_ip = await asyncio.to_thread(self._resolve_pinned_ip, url)
         async with self._dns_pin_guard(url, pinned_ip):
             # follow_redirects=False:被劫持的 LLM endpoint 若 302 到外部 host,
             # httpx 默认跟随且 DNS pinning 只 pin 原始 host,不校验重定向目标 →
@@ -461,19 +484,59 @@ class LLMGateway:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 return await client.post(url, json=payload, headers=headers)
 
+    async def list_models(self) -> list[str]:
+        """Fetch available model IDs from OpenAI-compatible `/models` endpoint."""
+        if self.config.mock:
+            return ["qwen2.5:1.5b", "gpt-4o-mini", "deepseek-chat"]
+        url = f"{self.config.endpoint.rstrip('/')}/models"
+        headers = {}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        await asyncio.to_thread(self._assert_no_dns_rebind)
+        pinned_ip = await asyncio.to_thread(self._resolve_pinned_ip, url)
+        async with self._dns_pin_guard(url, pinned_ip):
+            async with httpx.AsyncClient(timeout=min(15.0, float(self.config.timeout_sec)), follow_redirects=False) as client:
+                resp = await client.get(url, headers=headers)
+        resp.raise_for_status()
+        body = resp.json()
+        models: list[str] = []
+        if isinstance(body, dict) and isinstance(body.get("data"), list):
+            for item in body["data"]:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                    models.append(item["id"].strip())
+        elif isinstance(body, dict) and isinstance(body.get("models"), list):
+            for item in body["models"]:
+                if isinstance(item, str) and item.strip():
+                    models.append(item.strip())
+                elif isinstance(item, dict):
+                    name = item.get("id") or item.get("name") or item.get("model")
+                    if isinstance(name, str) and name.strip():
+                        models.append(name.strip())
+        return sorted(set(models))
+
     # ---- DNS pinning(防 DNS rebinding 攻击)----
     # 思路:在 LLM 调用期间,临时把 socket.getaddrinfo 改成对目标域名返回校验过的 IP。
     # URL 仍用域名(SSL SNI 校验用域名),但 socket connect 走固定 IP,
     # 解决 "把 host 换成 IP 后 SSL cert IP mismatch" 的问题。
 
     _socket_patch_active: bool = False
-    _socket_patch_lock = asyncio.Lock()
+    _socket_patch_locks: dict = {}
     _base_getaddrinfo = socket.getaddrinfo
     _original_getaddrinfo = None
-    # 多 host pin 映射 host -> (ip, default_port)。早期是单 host 字段,
-    # 在并发/重入下会丢 pin:第二个 host 的 pin 被跳过(标志位已置位),
-    # 或卸载时把第一个 host 的 pin 一并清掉(无条件还原 getaddrinfo)。
     _pinned_map: dict = {}
+
+    @classmethod
+    def _get_socket_patch_lock(cls) -> asyncio.Lock:
+        import weakref
+
+        if not isinstance(cls._socket_patch_locks, weakref.WeakKeyDictionary):
+            cls._socket_patch_locks = weakref.WeakKeyDictionary()
+        loop = asyncio.get_running_loop()
+        lock = cls._socket_patch_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._socket_patch_locks[loop] = lock
+        return lock
 
     @classmethod
     @asynccontextmanager
@@ -481,14 +544,7 @@ class LLMGateway:
         if not pinned_ip:
             yield
             return
-        # 锁跨整个请求持有,串行化所有 LLM 调用。这是有意的:socket.getaddrinfo
-        # 是进程全局 patch,并发 install/remove 会让一个请求的 pin 被另一个
-        # 请求的 remove 失效,破坏 DNS rebinding 防御。并发退化换正确性。
-        # 用 asyncio.Lock 而非 threading.Lock:协程在获取锁前被取消时,
-        # asyncio.Lock.acquire 直接抛 CancelledError 且不持锁,try/finally
-        # 安全释放;threading.Lock 经 to_thread(acquire) 在取消时 worker 线程
-        # 仍会拿到锁而协程已取消,release 永不执行 → 锁永久孤立、后续全死锁。
-        async with cls._socket_patch_lock:
+        async with cls._get_socket_patch_lock():
             cls._install_socket_patch(url, pinned_ip)
             try:
                 yield

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.config import LLMConfig
 from app.services.llm_gateway import LLMGateway, EndpointSecurityError
 from app.services.llm_prompts import DEFAULT_PROMPTS
+from app.services.secret_store import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger("Matrix_LLM_API")
 
@@ -28,6 +29,13 @@ def _load_prompts(settings_repo) -> dict:
     """
     prompts = dict(DEFAULT_PROMPTS)
     if settings_repo is None:
+        return prompts
+    if hasattr(settings_repo, "get_many"):
+        found = settings_repo.get_many([f"{LLM_PROMPT_KEY_PREFIX}{op}" for op in DEFAULT_PROMPTS])
+        for op in DEFAULT_PROMPTS:
+            v = found.get(f"{LLM_PROMPT_KEY_PREFIX}{op}")
+            if v:
+                prompts[op] = v
         return prompts
     for op in DEFAULT_PROMPTS:
         v = settings_repo.get(f"{LLM_PROMPT_KEY_PREFIX}{op}")
@@ -118,22 +126,30 @@ def _effective_llm_cfg(repo=None) -> tuple[LLMConfig, str, Optional[str]]:
     if repo is None:
         return base, "env", None
 
-    provider = repo.get(f"{LLM_SETTING_PREFIX}provider")
-    has_override = any(k.startswith(LLM_SETTING_PREFIX) for k in repo.all_keys())
-    if not has_override:
-        return base, "env", provider
+    if hasattr(repo, "get_by_prefix"):
+        values = repo.get_by_prefix(LLM_SETTING_PREFIX)
+        provider = values.get(f"{LLM_SETTING_PREFIX}provider")
+        if not values:
+            return base, "env", provider
+        get_val = values.get
+    else:
+        provider = repo.get(f"{LLM_SETTING_PREFIX}provider")
+        has_override = any(k.startswith(LLM_SETTING_PREFIX) for k in repo.all_keys())
+        if not has_override:
+            return base, "env", provider
+        get_val = repo.get
 
+    db_api_key = decrypt_secret(get_val(f"{LLM_SETTING_PREFIX}api_key"))
     cfg = replace(
         base,
-        enabled=_to_bool(repo.get(f"{LLM_SETTING_PREFIX}enabled"), base.enabled),
-        endpoint=repo.get(f"{LLM_SETTING_PREFIX}endpoint") or base.endpoint,
-        model=repo.get(f"{LLM_SETTING_PREFIX}model") or base.model,
-        # Secrets are environment-owned and are never loaded from SQLite.
-        api_key=base.api_key,
-        timeout_sec=_to_int(repo.get(f"{LLM_SETTING_PREFIX}timeout_sec"), base.timeout_sec),
-        max_input_tokens=_to_int(repo.get(f"{LLM_SETTING_PREFIX}max_input_tokens"), base.max_input_tokens),
-        mock=_to_bool(repo.get(f"{LLM_SETTING_PREFIX}mock"), base.mock),
-        allow_public=_to_bool(repo.get(f"{LLM_SETTING_PREFIX}allow_public"), base.allow_public),
+        enabled=_to_bool(get_val(f"{LLM_SETTING_PREFIX}enabled"), base.enabled),
+        endpoint=get_val(f"{LLM_SETTING_PREFIX}endpoint") or base.endpoint,
+        model=get_val(f"{LLM_SETTING_PREFIX}model") or base.model,
+        api_key=db_api_key or base.api_key,
+        timeout_sec=_to_int(get_val(f"{LLM_SETTING_PREFIX}timeout_sec"), base.timeout_sec),
+        max_input_tokens=_to_int(get_val(f"{LLM_SETTING_PREFIX}max_input_tokens"), base.max_input_tokens),
+        mock=_to_bool(get_val(f"{LLM_SETTING_PREFIX}mock"), base.mock),
+        allow_public=_to_bool(get_val(f"{LLM_SETTING_PREFIX}allow_public"), base.allow_public),
     )
     return cfg, "settings", provider
 
@@ -184,6 +200,7 @@ class LLMSettingsRequest(BaseModel):
     endpoint: str = Field(..., min_length=1, max_length=500)
     model: str = Field(..., min_length=1, max_length=200)
     api_key: Optional[str] = Field(None, max_length=500)
+    clear_api_key: bool = False
     allow_public: bool = False
     timeout_sec: int = Field(60, ge=1, le=600)
     max_input_tokens: int = Field(8000, ge=500, le=200000)
@@ -254,9 +271,10 @@ async def test_llm_connection(request: Request):
         available = True
     else:
         try:
-            available = await LLMGateway(cfg).is_available()
+            gw = LLMGateway(cfg)
+            available = await gw.is_available()
             if not available:
-                error = "LLM 连接测试失败"
+                error = getattr(gw, "last_probe_error", None) or "LLM 连接测试失败"
         except EndpointSecurityError:
             available = False
             error = "LLM endpoint 配置不安全"
@@ -285,6 +303,44 @@ async def test_llm_connection(request: Request):
     }
 
 
+class LLMModelsRequest(BaseModel):
+    endpoint: Optional[str] = Field(None, max_length=500)
+    api_key: Optional[str] = Field(None, max_length=500)
+    allow_public: Optional[bool] = None
+    mock: Optional[bool] = None
+
+
+@router.post("/v1/llm/models")
+async def list_llm_models(request: Request, body: Optional[LLMModelsRequest] = None):
+    """Fetch available models from the configured or draft LLM endpoint."""
+    cfg, _source, _provider = _effective_llm_cfg(_settings_repo(request))
+    endpoint = (body.endpoint if body and body.endpoint else cfg.endpoint).strip().rstrip("/")
+    if not endpoint.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail="endpoint 必须以 http:// 或 https:// 开头")
+    api_key = (
+        body.api_key.strip()
+        if body and body.api_key and body.api_key.strip()
+        else cfg.api_key
+    )
+    allow_public = body.allow_public if body and body.allow_public is not None else cfg.allow_public
+    mock = body.mock if body and body.mock is not None else cfg.mock
+    probe_cfg = replace(
+        cfg,
+        enabled=True,
+        endpoint=endpoint,
+        api_key=api_key,
+        allow_public=allow_public,
+        mock=mock,
+    )
+    try:
+        models = await LLMGateway(probe_cfg).list_models()
+        return {"models": models}
+    except EndpointSecurityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"加载模型列表失败: {exc}") from None
+
+
 @router.get("/v1/llm/settings")
 def get_llm_settings(request: Request):
     cfg, source, provider = _effective_llm_cfg(_settings_repo(request))
@@ -308,12 +364,6 @@ def update_llm_settings(body: LLMSettingsRequest, request: Request):
     if repo is None:
         raise HTTPException(status_code=500, detail="settings repository unavailable")
 
-    if body.api_key and body.api_key.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="API Key 不写入数据库，请通过 LLM_API_KEY 环境变量配置",
-        )
-
     repo.set(f"{LLM_SETTING_PREFIX}provider", body.provider)
     repo.set(f"{LLM_SETTING_PREFIX}enabled", str(body.enabled).lower())
     repo.set(f"{LLM_SETTING_PREFIX}endpoint", body.endpoint)
@@ -322,8 +372,10 @@ def update_llm_settings(body: LLMSettingsRequest, request: Request):
     repo.set(f"{LLM_SETTING_PREFIX}timeout_sec", str(body.timeout_sec))
     repo.set(f"{LLM_SETTING_PREFIX}max_input_tokens", str(body.max_input_tokens))
     repo.set(f"{LLM_SETTING_PREFIX}mock", str(body.mock).lower())
-    # Remove plaintext keys left by pre-release builds.
-    repo.delete(f"{LLM_SETTING_PREFIX}api_key")
+    if body.clear_api_key:
+        repo.delete(f"{LLM_SETTING_PREFIX}api_key")
+    elif body.api_key and body.api_key.strip():
+        repo.set(f"{LLM_SETTING_PREFIX}api_key", encrypt_secret(body.api_key.strip()))
     # A result for the previous endpoint/model must not survive a save. Saving
     # is passive; a new result is created only by POST /v1/llm/test.
     request.app.state.llm_probe_result = None

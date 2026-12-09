@@ -19,7 +19,7 @@ logger = logging.getLogger("ASR_Engine")
 # Immutable upstream revisions are security boundaries, not optional tuning.
 # Environment overrides remain available for reviewed upgrades and mirrors.
 QWEN_ASR_REVISION = os.environ.get(
-    "QWEN_ASR_REVISION", "4ce9cc728b473a5aedbe7b6e1ea45646316824dc"
+    "QWEN_ASR_REVISION", "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 )
 QWEN_ALIGNER_REVISION = os.environ.get(
     "QWEN_ALIGNER_REVISION", "cf1c50164ea3ac48240d12bef5ead74aee0720cc"
@@ -216,9 +216,12 @@ class ASREngine:
         if len(audio_data) < 1600:
             return audio_data
         
-        # 1. 高通滤波（去除低频噪声，如电源嗡嗡声）
+        # 1. 高通滤波（去除低频噪声，如电源嗡嗡声）— 缓存 SOS 系数避免每帧重算
         try:
-            sos = signal.butter(4, 80, btype='highpass', fs=self.sample_rate, output='sos')
+            sos = getattr(self, "_highpass_sos", None)
+            if sos is None:
+                sos = signal.butter(4, 80, btype='highpass', fs=self.sample_rate, output='sos')
+                self._highpass_sos = sos
             audio_data = signal.sosfilt(sos, audio_data)
         except Exception:
             pass
@@ -304,51 +307,9 @@ class ASREngine:
 
     def evaluate_audio_quality(self, audio_data: np.ndarray) -> dict:
         """评估音频质量"""
-        if len(audio_data) == 0:
-            return {"quality": "empty", "score": 0}
-        
-        rms = np.sqrt(np.mean(audio_data**2))
-        peak = np.max(np.abs(audio_data))
-        
-        # 计算动态范围
-        if rms > 0:
-            dynamic_range = 20 * np.log10(peak / (rms + 1e-10))
-        else:
-            dynamic_range = 0
-        
-        # 零交叉率（语音特征）
-        zero_crossings = np.sum(np.abs(np.diff(np.sign(audio_data)))) / (2 * len(audio_data))
-        
-        # 评分
-        score = 100
-        if rms < 0.005:
-            score -= 40  # 音量太低
-        elif rms < 0.02:
-            score -= 20  # 音量偏低
-        elif rms > 0.5:
-            score -= 30  # 可能削波
-        
-        if dynamic_range < 3:
-            score -= 20  # 动态范围太小
-        
-        # 返回评估结果
-        if score >= 80:
-            quality = "excellent"
-        elif score >= 60:
-            quality = "good"
-        elif score >= 40:
-            quality = "fair"
-        else:
-            quality = "poor"
-        
-        return {
-            "quality": quality,
-            "score": score,
-            "rms": float(rms),
-            "peak": float(peak),
-            "dynamic_range": float(dynamic_range),
-            "zero_crossing_rate": float(zero_crossings)
-        }
+        from engine.asr.common import evaluate_audio_quality as _evaluate_audio_quality
+
+        return _evaluate_audio_quality(audio_data)
 
     async def run_asr(self, audio_data, use_preprocessing=True):
         """语音转写

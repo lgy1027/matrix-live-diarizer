@@ -121,12 +121,14 @@ class InferenceCoordinator:
     # offline 饿死超时:超过后放宽进入条件,保证 refinement job 终被调度
     _OFFLINE_STARVE_TIMEOUT = 30.0
 
-    def __init__(self) -> None:
+    def __init__(self, *, offline_concurrency: int = 1) -> None:
         self._condition = asyncio.Condition()
-        self._active = False
+        self._offline_concurrency = max(1, int(offline_concurrency))
+        self._active = 0
         self._live_waiters = 0
         # 有 offline 已过饿死超时、正等待让位。live 见此会谦让一次,
         # 保证 starved offline 在下一个槽释放时优先进入。
+        self._offline_starving_count = 0
         self._offline_starving = False
         # 看门狗回调:槽 acquire/release 时通知 ApplicationRuntime 记录时刻 +
         # 当前持有者类型("live"/"offline"),用于区分 live 卡死(可疑泄漏)与
@@ -149,9 +151,9 @@ class InferenceCoordinator:
             self._live_waiters += 1
             try:
                 await self._condition.wait_for(
-                    lambda: not self._active and not self._offline_starving
+                    lambda: self._active == 0 and self._offline_starving_count == 0
                 )
-                self._active = True
+                self._active += 1
                 if self._on_acquired is not None:
                     self._on_acquired("live")
             finally:
@@ -175,9 +177,9 @@ class InferenceCoordinator:
             # 跑完才清。用 try/finally 保证任何退出路径(含 CancelledError)都复位。
             try:
                 while True:
-                    if not self._active and self._live_waiters == 0:
+                    if self._active < self._offline_concurrency and self._live_waiters == 0:
                         break
-                    if starved and not self._active:
+                    if starved and self._active < self._offline_concurrency:
                         break
                     if not starved:
                         if wait_start is None:
@@ -185,6 +187,7 @@ class InferenceCoordinator:
                         remaining = self._OFFLINE_STARVE_TIMEOUT - (time.monotonic() - wait_start)
                         if remaining <= 0:
                             starved = True
+                            self._offline_starving_count += 1
                             self._offline_starving = True
                             continue
                         timeout = remaining
@@ -193,17 +196,17 @@ class InferenceCoordinator:
                     try:
                         await asyncio.wait_for(self._condition.wait(), timeout=timeout)
                     except asyncio.TimeoutError:
-                        starved = True
-                        self._offline_starving = True
-                self._offline_starving = False
-                self._active = True
+                        if not starved:
+                            starved = True
+                            self._offline_starving_count += 1
+                            self._offline_starving = True
+                self._active += 1
                 if self._on_acquired is not None:
                     self._on_acquired("offline")
             finally:
-                # 正常退出时上面已清;取消/异常退出时此处兜底复位,避免 _offline_starving
-                # 残留 True 导致 live 永久阻塞。无论是否 starved 都 notify_all,
-                # 让等待的 live/offline 重新评估谓词,防止丢失唤醒。
-                self._offline_starving = False
+                if starved:
+                    self._offline_starving_count = max(0, self._offline_starving_count - 1)
+                    self._offline_starving = self._offline_starving_count > 0
                 self._condition.notify_all()
         try:
             yield
@@ -212,7 +215,7 @@ class InferenceCoordinator:
 
     async def _release(self) -> None:
         async with self._condition:
-            self._active = False
+            self._active = max(0, self._active - 1)
             if self._on_released is not None:
                 self._on_released()
             self._condition.notify_all()
@@ -237,10 +240,10 @@ class ApplicationRuntime:
     # live 卡死的另一信号是 _finish_deferred_processor 120s 超时直接置位。
     _SLOT_LEAK_THRESHOLD = 600.0  # 10 分钟:远超正常单次 live 推理时长
 
-    def __init__(self, asr: object, speaker: object) -> None:
+    def __init__(self, asr: object, speaker: object, *, offline_concurrency: int = 1) -> None:
         self._asr = asr
         self._speaker = speaker
-        self.inference = InferenceCoordinator()
+        self.inference = InferenceCoordinator(offline_concurrency=offline_concurrency)
         self._closed = False
         # 槽被连续占用的起始 monotonic 时刻;None 表示当前空闲。
         self._slot_held_since: Optional[float] = None
@@ -258,9 +261,10 @@ class ApplicationRuntime:
             self._slot_holder = holder
 
     def _mark_slot_released(self) -> None:
-        """推理槽释放时清零起始时刻与持有者。"""
-        self._slot_held_since = None
-        self._slot_holder = None
+        """推理槽释放时清零起始时刻与持有者（仅当无活跃持有者时）。"""
+        if self.inference._active == 0:
+            self._slot_held_since = None
+            self._slot_holder = None
 
     @property
     def slot_leaked(self) -> bool:

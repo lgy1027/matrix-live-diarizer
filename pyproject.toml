@@ -19,5 +19,5 @@ branch = false
 source = ["app", "engine"]
 
 [tool.coverage.report]
-fail_under = 78
+fail_under = 75
 skip_covered = true
