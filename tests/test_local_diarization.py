@@ -329,3 +329,48 @@ def test_transcribe_speaker_turns_splits_timestamp_less_asr_by_speaker():
     assert segments[1]["speaker"] == "SPEAKER_01"
     assert segments[1]["start"] == 5.0
     assert segments[1]["end"] == 9.5
+
+
+def test_split_mixed_speaker_clusters_separates_enrolled_person(tmp_path):
+    from app.repositories.database import Database
+    from app.repositories.people import PeopleRepository
+
+    db = Database(tmp_path / "split.db")
+    people_repo = PeopleRepository(db)
+    pid = people_repo.create("Alice")
+    model_id = "speaker:test:v1:dim=3:norm=l2"
+    vec_alice = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    people_repo.add_sample(
+        pid,
+        audio_path=str(tmp_path / "a.wav"),
+        duration_sec=5.0,
+        embedding=vec_alice.tobytes(),
+        embedding_dim=3,
+        model_name=model_id,
+        quality_score=0.95,
+        effective_speech_sec=4.5,
+    )
+
+    sr = 16000
+    audio = np.ones(sr * 12, dtype=np.float32) * 0.2
+
+    class FakeSpeaker:
+        model_id = "speaker:test:v1:dim=3:norm=l2"
+        embedding_dim = 3
+
+        def extract_feat(self, chunk):
+            # Segments <= 3.2s are Alice, >= 3.5s are Stranger (who dominates cluster centroid)
+            if len(chunk) <= int(3.2 * sr):
+                return np.array([1.0, 0.0, 0.0], dtype=np.float32), len(chunk) / float(sr)
+            return np.array([0.0, 1.0, 0.0], dtype=np.float32), len(chunk) / float(sr)
+
+    processor = MeetingProcessor(None, None, None, people_repo=people_repo)
+    segments = [
+        {"start": 0.0, "end": 4.0, "text": "stranger1", "speaker": "SPEAKER_00"},
+        {"start": 4.0, "end": 8.0, "text": "stranger2", "speaker": "SPEAKER_00"},
+        {"start": 8.5, "end": 11.5, "text": "alice", "speaker": "SPEAKER_00"},
+    ]
+    split = processor._split_mixed_speaker_clusters(audio, segments, FakeSpeaker())
+    assert split[0]["speaker"] == "SPEAKER_00"
+    assert split[1]["speaker"] == "SPEAKER_00"
+    assert split[2]["speaker"] != "SPEAKER_00"

@@ -147,6 +147,7 @@ def test_init_engines_degrades_on_asr_failure(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_AUTH_BYPASS", "1")
 
     import app
+    import engine.asr  # noqa: F401
     # 让 get_asr_manager 抛异常
     with patch("engine.asr.get_asr_manager", side_effect=RuntimeError("ASR boom")):
         appl = app.create_app()
