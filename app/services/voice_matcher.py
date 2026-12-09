@@ -132,7 +132,7 @@ def match_person(
     embedding: np.ndarray,
     samples: list[dict],
     *,
-    threshold: float = 0.78,
+    threshold: float = 0.55,
     margin: float = 0.03,
     model_id: str | None = None,
 ) -> tuple[str | None, float]:
@@ -144,6 +144,21 @@ def match_person(
     """
     ranked = _rank_people(embedding, samples, model_id=model_id)
     return _select_from_ranked(ranked, threshold=threshold, margin=margin)
+
+
+def _person_similarity(
+    query_unit: np.ndarray,
+    entries: list[tuple[np.ndarray, float, float, bool]] | list[tuple[np.ndarray, float]],
+) -> float:
+    if len(entries) == 1:
+        return float(np.dot(query_unit, entries[0][0]))
+    vecs = np.stack([item[0] for item in entries])
+    weights = np.array([item[1] for item in entries], dtype=np.float32)
+    centroid = np.average(vecs, axis=0, weights=weights)
+    c_norm = float(np.linalg.norm(centroid))
+    centroid_score = float(np.dot(query_unit, centroid / c_norm)) if c_norm > 1e-8 else 0.0
+    top_k = sorted((float(np.dot(query_unit, item[0])) for item in entries), reverse=True)[:2]
+    return 0.55 * centroid_score + 0.45 * (sum(top_k) / len(top_k))
 
 
 def classify_person_match(
@@ -158,6 +173,7 @@ def classify_person_match(
     auto_margin: float,
     min_auto_samples: int = 2,
     min_auto_speech_sec: float = 5.0,
+    meeting_cohort_vectors: list[np.ndarray] | None = None,
 ) -> IdentityMatchDecision:
     """Classify a compatible voice match without treating weak evidence as identity.
 
@@ -200,6 +216,31 @@ def classify_person_match(
                         z_score = apply_snorm(top_score, probe_cohort, enroll_cohort)
                         if z_score >= 2.5:
                             return IdentityMatchDecision(top_id, top_score, "suggested")
+        # 本场会议内说话人队列自校准：当同一场会议中有 >= 2 个其他说话人时，
+        # 若候选人相对同场其他说话人显著突出（高 Z-Score 且领先第二高说话人 >= 0.15），
+        # 即使跨设备导致绝对分略低于固定阈值，也可安全给出温和建议。
+        if (
+            ranked
+            and meeting_cohort_vectors
+            and len(meeting_cohort_vectors) >= 2
+            and ranked[0][1] >= max(0.45, suggestion_threshold - 0.12)
+        ):
+            top_id, top_score = ranked[0]
+            runner_up_person = ranked[1][1] if len(ranked) > 1 else -1.0
+            if top_score - runner_up_person >= suggestion_margin:
+                target_entries = per_person.get(top_id, [])
+                other_scores: list[float] = []
+                for other_vec in meeting_cohort_vectors:
+                    ov = np.asarray(other_vec, dtype=np.float32).reshape(-1)
+                    onorm = float(np.linalg.norm(ov))
+                    if ov.size and onorm > 1e-8 and np.isfinite(ov).all():
+                        other_scores.append(_person_similarity(ov / onorm, target_entries))
+                if len(other_scores) >= 2:
+                    mean_other = float(np.mean(other_scores))
+                    std_other = max(float(np.std(other_scores)), 0.05)
+                    z_meeting = (top_score - mean_other) / std_other
+                    if z_meeting >= 2.5 and (top_score - max(other_scores)) >= 0.15:
+                        return IdentityMatchDecision(top_id, top_score, "suggested")
         return IdentityMatchDecision(None, score, "anonymous")
 
     auto_person_id, _ = _select_from_ranked(

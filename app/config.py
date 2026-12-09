@@ -174,21 +174,21 @@ class SpeakerConfig:
     """声纹引擎: campplus / eres2net / wespeaker"""
     engine_type: str = "campplus"
     # Legacy fallback kept for integrations that have not selected an engine.
-    person_match_threshold: float = 0.78
+    person_match_threshold: float = 0.55
     person_match_margin: float = 0.03
-    campplus_match_threshold: float = 0.78
+    campplus_match_threshold: float = 0.55
     campplus_match_margin: float = 0.03
-    eres2net_match_threshold: float = 0.78
+    eres2net_match_threshold: float = 0.55
     eres2net_match_margin: float = 0.03
-    wespeaker_match_threshold: float = 0.78
+    wespeaker_match_threshold: float = 0.55
     wespeaker_match_margin: float = 0.03
-    person_auto_match_threshold: float = 0.88
+    person_auto_match_threshold: float = 0.68
     person_auto_match_margin: float = 0.08
-    campplus_auto_match_threshold: float = 0.88
+    campplus_auto_match_threshold: float = 0.68
     campplus_auto_match_margin: float = 0.08
-    eres2net_auto_match_threshold: float = 0.88
+    eres2net_auto_match_threshold: float = 0.68
     eres2net_auto_match_margin: float = 0.08
-    wespeaker_auto_match_threshold: float = 0.88
+    wespeaker_auto_match_threshold: float = 0.68
     wespeaker_auto_match_margin: float = 0.08
     diarization_device: str = "auto"
 
@@ -241,9 +241,9 @@ class SpeakerConfig:
                 "无效 PYANNOTE_DEVICE=%r，回退 auto", diarization_device
             )
             diarization_device = "auto"
-        fallback_threshold = get_env_float("PERSON_MATCH_THRESHOLD", 0.78)
+        fallback_threshold = get_env_float("PERSON_MATCH_THRESHOLD", 0.55)
         fallback_margin = get_env_float("PERSON_MATCH_MARGIN", 0.03)
-        fallback_auto_threshold = get_env_float("PERSON_AUTO_MATCH_THRESHOLD", 0.88)
+        fallback_auto_threshold = get_env_float("PERSON_AUTO_MATCH_THRESHOLD", 0.68)
         fallback_auto_margin = get_env_float("PERSON_AUTO_MATCH_MARGIN", 0.08)
         return cls(
             engine_type=get_env_str("SPEAKER_ENGINE", "campplus").lower(),

@@ -130,7 +130,10 @@ async function loadModels() {
     models.value = null
   }
 }
-onMounted(loadModels)
+onMounted(() => {
+  live.resetSession()
+  void loadModels()
+})
 </script>
 
 <template>

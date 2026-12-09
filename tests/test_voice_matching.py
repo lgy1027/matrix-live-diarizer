@@ -321,3 +321,43 @@ def test_auto_enroll_confirmed_speaker_adds_clean_meeting_sample(tmp_path, monke
     )
     assert sample_id is not None
     assert people_repo.get(person_id)["sample_count"] == 1
+
+
+def test_in_meeting_cohort_rescues_cross_device_speaker():
+    model_id = "speaker:test:v1:dim=4:norm=l2"
+    samples = [sample("alice", [1.0, 0.0, 0.0, 0.0], model_id=model_id)]
+    # 跨设备场景下本人分数略低于固定阈值 0.55 (0.50)，但显著高于同场另外两位说话人 (0.10, 0.15)
+    alice_meeting_vec = np.array([0.50, 0.0, 0.0, 0.866], dtype=np.float32)
+    alice_meeting_vec /= np.linalg.norm(alice_meeting_vec)
+    other_1 = np.array([0.10, 0.99, 0.0, 0.0], dtype=np.float32)
+    other_2 = np.array([0.15, 0.0, 0.98, 0.0], dtype=np.float32)
+
+    rescued = classify_person_match(
+        alice_meeting_vec,
+        samples,
+        model_id=model_id,
+        speech_duration=8.0,
+        suggestion_threshold=0.55,
+        suggestion_margin=0.03,
+        auto_threshold=0.68,
+        auto_margin=0.06,
+        meeting_cohort_vectors=[other_1, other_2],
+    )
+    assert rescued.person_id == "alice"
+    assert rescued.status == "suggested"
+
+    # 若同场其他说话人分数也很接近（无显著区分度），则不强行建议
+    close_other = np.array([0.42, 0.90, 0.0, 0.0], dtype=np.float32)
+    rejected = classify_person_match(
+        alice_meeting_vec,
+        samples,
+        model_id=model_id,
+        speech_duration=8.0,
+        suggestion_threshold=0.55,
+        suggestion_margin=0.03,
+        auto_threshold=0.68,
+        auto_margin=0.06,
+        meeting_cohort_vectors=[close_other, other_2],
+    )
+    assert rejected.person_id is None
+    assert rejected.status == "anonymous"

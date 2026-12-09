@@ -453,6 +453,20 @@ export const useLiveStore = defineStore('live', () => {
     console.info('[live] 转写视图已清空(服务端会话不受影响)')
   }
 
+  function resetSession() {
+    if (rec.value || finalizing.value) return
+    clearTypewriters()
+    segments.value = []
+    speakers.value = new Map()
+    sessionSpeakers.value = new Map()
+    sessionId.value = null
+    sessionTitle.value = null
+    refinementStatus.value = 'idle'
+    refinementJobId.value = null
+    recTimer.value = 0
+    recRMS.value = 0
+  }
+
   return {
     clientId,
     sessionId,
@@ -475,6 +489,7 @@ export const useLiveStore = defineStore('live', () => {
     stopRec,
     rename,
     clearTranscript,
+    resetSession,
     getDisplayName,
     renameSpeakerGlobal,
     renameSegmentSpeaker,

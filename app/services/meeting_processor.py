@@ -447,6 +447,24 @@ class MeetingProcessor:
             "speaker_identity": _speaker_provenance(engines.speaker) if engines.speaker is not None else None,
             "generated_at": generated_at,
         }
+        if (
+            meeting.get("processing_mode") == "meeting"
+            and diarization_status == "completed"
+            and audio is not None
+            and self.people_repo is not None
+            and engines.speaker is not None
+            and hasattr(engines.speaker, "extract_feat")
+            and len(final_segments) >= 2
+        ):
+            async with self.runtime.inference.offline():
+                final_segments = await await_uninterruptible(
+                    asyncio.to_thread(
+                        self._split_mixed_speaker_clusters,
+                        audio,
+                        final_segments,
+                        engines.speaker,
+                    )
+                )
         replacement = [
             {
                 "segment_index": index,
@@ -864,6 +882,122 @@ class MeetingProcessor:
         hi = min(piece.size, (int(active[-1]) + 1 + pad_frames) * frame_len)
         return piece[lo:hi] if hi > lo else piece
 
+    def _split_mixed_speaker_clusters(
+        self,
+        audio: np.ndarray,
+        segments: list[dict],
+        speaker_engine: object,
+    ) -> list[dict]:
+        """Split diarization clusters that accidentally merged an enrolled person with others."""
+        from app.services.voice_matcher import classify_person_match, match_person
+        from engine.speaker.speaker_factory import embedding_model_id
+
+        sample_rate = config.audio.sample_rate
+        model_id = embedding_model_id(speaker_engine)
+        dim = int(getattr(speaker_engine, "embedding_dim", 0) or 0)
+        if not model_id or dim <= 0:
+            return segments
+        samples = self.people_repo.matching_samples(model_id, dim)
+        if not samples:
+            return segments
+
+        threshold, margin = config.speaker.person_match_policy(model_id)
+        auto_threshold, auto_margin = config.speaker.person_auto_match_policy(model_id)
+
+        grouped: dict[str, list[int]] = {}
+        used_labels: set[str] = set()
+        for idx, seg in enumerate(segments):
+            lbl = seg.get("speaker")
+            if lbl:
+                s_lbl = str(lbl)
+                used_labels.add(s_lbl)
+                grouped.setdefault(s_lbl, []).append(idx)
+
+        next_spk_num = 0
+        while f"SPEAKER_{next_spk_num:02d}" in used_labels:
+            next_spk_num += 1
+
+        out = [dict(s) for s in segments]
+        for label, idxs in grouped.items():
+            if len(idxs) < 2:
+                continue
+            seg_vecs: list[tuple[int, np.ndarray, float]] = []
+            for idx in idxs:
+                st = max(0, int(float(out[idx].get("start", 0)) * sample_rate))
+                en = min(len(audio), int(float(out[idx].get("end", 0)) * sample_rate))
+                dur = (en - st) / float(sample_rate)
+                if dur < 1.2:
+                    continue
+                trimmed = self._trim_piece_silence(
+                    np.asarray(audio[st:en], dtype=np.float32), sample_rate
+                )
+                if len(trimmed) < int(0.8 * sample_rate):
+                    continue
+                res = speaker_engine.extract_feat(trimmed)
+                emb = res[0] if isinstance(res, tuple) else res
+                if emb is None:
+                    continue
+                vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+                norm = float(np.linalg.norm(vec))
+                if not np.isfinite(vec).all() or norm <= 1e-6 or vec.size != dim:
+                    continue
+                seg_vecs.append((idx, vec / norm, dur))
+            if len(seg_vecs) < 2:
+                continue
+
+            weights = [min(d, 10.0) for _, _, d in seg_vecs]
+            centroid = np.average(np.stack([v for _, v, _ in seg_vecs]), axis=0, weights=weights)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm <= 1e-6:
+                continue
+            centroid /= c_norm
+            whole = classify_person_match(
+                centroid,
+                samples,
+                model_id=model_id,
+                speech_duration=sum(d for _, _, d in seg_vecs),
+                suggestion_threshold=threshold,
+                suggestion_margin=margin,
+                auto_threshold=auto_threshold,
+                auto_margin=auto_margin,
+            )
+            if whole.person_id is not None:
+                continue
+
+            per_person_hits: dict[str, list[tuple[int, float, float]]] = {}
+            for idx, v, dur in seg_vecs:
+                pid, sc = match_person(
+                    v, samples, threshold=threshold, margin=margin, model_id=model_id
+                )
+                if pid:
+                    per_person_hits.setdefault(pid, []).append((idx, sc, dur))
+            if not per_person_hits:
+                continue
+
+            best_pid, hits = max(
+                per_person_hits.items(),
+                key=lambda kv: sum(d for _, _, d in kv[1]),
+            )
+            if sum(d for _, _, d in hits) < 1.5 or len(hits) >= len(seg_vecs):
+                continue
+            hit_idxs = {idx for idx, _, _ in hits}
+            # 确认同簇中存在明显不属于该人物的片段，才拆分出独立说话人
+            non_matching = [
+                idx for idx, v, _ in seg_vecs
+                if idx not in hit_idxs
+                and match_person(v, [s for s in samples if s["person_id"] == best_pid], threshold=threshold - 0.12, margin=0.0, model_id=model_id)[0] is None
+            ]
+            if not non_matching:
+                continue
+
+            new_label = f"SPEAKER_{next_spk_num:02d}"
+            used_labels.add(new_label)
+            while f"SPEAKER_{next_spk_num:02d}" in used_labels:
+                next_spk_num += 1
+            for idx in hit_idxs:
+                out[idx]["speaker"] = new_label
+        return out
+
     async def _match_known_people(
         self,
         meeting_id: str,
@@ -885,6 +1019,7 @@ class MeetingProcessor:
             duration = (end - start) / sample_rate
             if duration >= 1.0:
                 grouped.setdefault(str(label), []).append((audio[start:end], duration))
+        prepared: list[tuple[str, np.ndarray, float]] = []
         for label, pieces in grouped.items():
             # Discontinuous turns must not be concatenated into an artificial
             # waveform. Use a bounded, duration-weighted prototype instead.
@@ -950,21 +1085,26 @@ class MeetingProcessor:
                         weights = [weights[i] for i in inliers]
             vector = np.average(np.stack(vectors), axis=0, weights=weights)
             vector = vector / (np.linalg.norm(vector) + 1e-6)
+            prepared.append((label, vector, sum(successful_durations)))
+
+        for label, vector, total_dur in prepared:
             model_id = embedding_model_id(speaker_engine, int(vector.size))
             samples = self.people_repo.matching_samples(model_id, int(vector.size))
             threshold, margin = config.speaker.person_match_policy(model_id)
             auto_threshold, auto_margin = config.speaker.person_auto_match_policy(
                 model_id
             )
+            other_vectors = [v for other_lbl, v, _ in prepared if other_lbl != label]
             decision = classify_person_match(
                 vector,
                 samples,
                 model_id=model_id,
-                speech_duration=sum(successful_durations),
+                speech_duration=total_dur,
                 suggestion_threshold=threshold,
                 suggestion_margin=margin,
                 auto_threshold=auto_threshold,
                 auto_margin=auto_margin,
+                meeting_cohort_vectors=other_vectors,
             )
             if decision.person_id:
                 self.meeting_repo.suggest_speaker(
