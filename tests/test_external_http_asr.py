@@ -90,6 +90,7 @@ def test_external_asr_settings_api_endpoints(tmp_path, monkeypatch):
     from app.repositories.settings import SettingsRepository
 
     monkeypatch.setenv("STORAGE_DB_PATH", str(tmp_path / "ext_asr.db"))
+    monkeypatch.setenv("DEPLOYMENT_MODE", "local")
     monkeypatch.setenv("LLM_MOCK", "true")
     monkeypatch.setenv("TEST_AUTH_BYPASS", "1")
     application = app_pkg.create_app()
