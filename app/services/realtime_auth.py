@@ -8,6 +8,7 @@ import os
 import time
 
 from app.config import config
+from app.middleware.rate_limit import parse_trusted_networks, resolve_client_ip
 from app.middleware.security import is_trusted_browser_origin
 
 
@@ -21,11 +22,9 @@ _WS_CONNECT_MAX = 20               # 窗口内每 IP 最大连接数
 # 信任的反代 CIDR(与 RateLimitMiddleware 默认一致)。仅当 WS 直连 IP 落在这些
 # 网段时才采纳 X-Forwarded-For,防客户端伪造 XFF 绕过限流。反代部署(lan/public)
 # 在 .env 显式配置 TRUSTED_PROXIES 为具体反代 IP。
-_WS_TRUSTED_NETWORKS = [
-    ipaddress.ip_network(c, strict=False)
-    for c in os.environ.get("TRUSTED_PROXIES", "127.0.0.0/8,::1/128").split(",")
-    if c.strip()
-]
+_WS_TRUSTED_NETWORKS = parse_trusted_networks(
+    os.environ.get("TRUSTED_PROXIES", "127.0.0.0/8,::1/128")
+)
 _ws_connect_log: dict[str, collections.deque] = {}
 # 进程级 IP 字典容量上限,防公网扫描/IPv6 轮换 never-again 的 IP 永驻内存。
 _WS_MAX_TRACKED_IPS = 50_000
@@ -50,25 +49,9 @@ def _ws_sweep_tracked() -> None:
 
 
 def _ws_client_ip(websocket) -> str:
-    """解析 WS 客户端 IP:直连来自可信反代时读 X-Forwarded-For,否则用 socket peer。
-
-    与 RateLimitMiddleware._get_client_ip 同策略。反代后所有 WS 直连都是 proxy IP,
-    不读 XFF 会导致全站共享同一限流桶(单点 DoS);但无条件信任 XFF 又可被伪造。
-    仅在直连 IP ∈ trusted_proxies 时采纳。
-
-    注意:local 模式直连恒为 loopback(命中默认 trusted_proxies),此时也采纳 XFF,
-    以支持"本机起反代(如 nginx)再回连"的部署形态。local 威胁模型假定本机可信;
-    若担心本机进程伪造 XFF 绕限流,应切 lan/public 模式 + 显式配 TRUSTED_PROXIES。
-    """
+    """解析 WS 客户端 IP:直连来自可信反代时读 X-Forwarded-For,否则用 socket peer。"""
     direct = websocket.client.host if websocket.client else ""
-    if direct and _is_ws_trusted(direct):
-        forwarded = websocket.headers.get("X-Forwarded-For")
-        if forwarded:
-            return _canonical_ip(forwarded.split(",")[0])
-        real_ip = websocket.headers.get("X-Real-IP")
-        if real_ip:
-            return _canonical_ip(real_ip)
-    return _canonical_ip(direct)
+    return _canonical_ip(resolve_client_ip(direct, websocket.headers, _WS_TRUSTED_NETWORKS))
 
 
 def _canonical_ip(value: str) -> str:
@@ -76,14 +59,6 @@ def _canonical_ip(value: str) -> str:
         return str(ipaddress.ip_address(value.strip()))
     except (ValueError, AttributeError):
         return "unknown"
-
-
-def _is_ws_trusted(ip_str: str) -> bool:
-    try:
-        addr = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return False
-    return any(addr in net for net in _WS_TRUSTED_NETWORKS)
 
 
 def _ws_rate_limited(client_host: str) -> bool:
@@ -156,7 +131,7 @@ async def authenticate_websocket(websocket, client_id: str) -> bool:
             return False
         try:
             user_id = int(decoded["sub"])
-            user = auth_service.get_user(user_id)
+            user = await asyncio.to_thread(auth_service.get_user, user_id)
             if not user or not user.get("is_active"):
                 await websocket.close(code=4401, reason="用户不存在/禁用")
                 return False
@@ -220,7 +195,7 @@ async def ws_revalidate(websocket) -> bool:
         if not decoded:
             return False
         try:
-            user = auth_service.get_user(int(decoded["sub"]))
+            user = await asyncio.to_thread(auth_service.get_user, int(decoded["sub"]))
         except (ValueError, KeyError, TypeError):
             return False
         if not user or not user.get("is_active"):

@@ -35,5 +35,5 @@ export function encodeWav(pcm: Float32Array, sampleRate: number): Blob {
     offset += 2
   }
 
-  return new Blob([view], { type: 'audio/wav' })
+  return new Blob([buffer], { type: 'audio/wav' })
 }

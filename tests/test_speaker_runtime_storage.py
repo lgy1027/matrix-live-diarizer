@@ -22,9 +22,12 @@ ENGINE_FILES = (
 
 def test_live_speaker_engines_use_process_local_chroma() -> None:
     """匿名实时聚类不得写入跨进程、跨版本的 Chroma 数据库。"""
+    base_source = (ROOT / "engine" / "speaker" / "base_engine.py").read_text(encoding="utf-8")
+    assert "EphemeralClient" in base_source
+    assert "PersistentClient" not in base_source
     for engine_file in ENGINE_FILES:
         source = engine_file.read_text(encoding="utf-8")
-        assert "EphemeralClient" in source, engine_file.name
+        assert "EphemeralClient" in source or "_init_modelscope_runtime" in source, engine_file.name
         assert "PersistentClient" not in source, engine_file.name
 
 

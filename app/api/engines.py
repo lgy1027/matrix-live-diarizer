@@ -47,4 +47,9 @@ async def switch_engine(body: EngineSwitchRequest, request: Request):
         runtime.set_speaker(new_engine)
     if hasattr(request.app.state, "spk_engine"):
         request.app.state.spk_engine = new_engine
+    people_repo = getattr(request.app.state, "people_repo", None)
+    if people_repo is not None and new_engine is not None:
+        from app.services.voice_sample_reembed import reembed_missing_samples
+
+        asyncio.create_task(asyncio.to_thread(reembed_missing_samples, people_repo, new_engine))
     return EngineSwitchResponse(**result)

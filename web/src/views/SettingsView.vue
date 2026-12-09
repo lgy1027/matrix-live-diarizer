@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getEngines, getModels, switchAsrEngine, switchEngine, type AsrInfo, type EngineInfo, type ModelsInfo } from '../api/engines'
-import { getLlmSettings, getLlmStatus, saveLlmSettings, testLlmConnection, getLlmPrompts, saveLlmPrompts, type LlmSettings, type LlmPrompts } from '../api/llm'
+import { getEngines, getExternalAsrSettings, getModels, saveExternalAsrSettings, switchAsrEngine, switchEngine, type AsrInfo, type EngineInfo, type ExternalAsrSettings, type ModelsInfo } from '../api/engines'
+import { fetchLlmModels, getLlmSettings, getLlmStatus, saveLlmSettings, testLlmConnection, getLlmPrompts, saveLlmPrompts, type LlmSettings, type LlmPrompts } from '../api/llm'
 type LlmResp = Awaited<ReturnType<typeof getLlmStatus>>
 import { useDialog } from '../composables/useDialog'
 import EmText from '../components/EmText.vue'
@@ -16,6 +16,16 @@ const currentEngine = ref<string | null>(null)
 const models = ref<ModelsInfo | null>(null)
 const llm = ref<LlmResp | null>(null)
 const llmSettings = ref<LlmSettings | null>(null)
+const llmApiKey = ref('')
+const clearLlmKey = ref(false)
+const llmModelOptions = ref<string[]>([])
+const loadingLlmModels = ref(false)
+const modelDropdownOpen = ref(false)
+const externalAsr = ref<ExternalAsrSettings | null>(null)
+const externalAsrApiKey = ref('')
+const clearExternalAsrKey = ref(false)
+const savingExternalAsr = ref(false)
+const showExternalAsrForm = ref(false)
 const llmPrompts = ref<LlmPrompts | null>(null)
 const savingLlm = ref(false)
 const savingPrompts = ref(false)
@@ -23,6 +33,54 @@ const showPrompts = ref(false)
 const testingLlm = ref(false)
 const switchingEngine = ref<string | null>(null)
 const switchingAsr = ref<string | null>(null)
+const applyingPreset = ref<string | null>(null)
+
+const scenarioPresets = computed(() => {
+  const fastAsr = asrList.value.find(
+    (k) => asrEngines.value[k]?.supports_streaming && asrEngines.value[k]?.available !== false,
+  )
+    || (asrEngines.value['sensevoice']?.available !== false ? 'sensevoice' : null)
+    || (asrEngines.value['qwen3']?.available !== false ? 'qwen3' : currentAsr.value)
+  const balancedAsr = asrEngines.value['qwen3']?.available !== false ? 'qwen3' : currentAsr.value
+  const highSpk = engineList.value.find((k) => k === 'eres2net' || k === '3dspeaker' || k === 'wespeaker')
+    || (engines.value['campplus'] ? 'campplus' : currentEngine.value)
+  const balancedSpk = engines.value['campplus'] ? 'campplus' : currentEngine.value
+  return [
+    { key: 'balanced', title: t('settings.preset.balanced'), hint: t('settings.preset.balancedHint'), asr: balancedAsr, speaker: balancedSpk },
+    { key: 'realtime', title: t('settings.preset.realtime'), hint: t('settings.preset.realtimeHint'), asr: fastAsr, speaker: balancedSpk },
+    { key: 'accuracy', title: t('settings.preset.accuracy'), hint: t('settings.preset.accuracyHint'), asr: balancedAsr, speaker: highSpk },
+  ]
+})
+
+const activePresetKey = computed(() =>
+  scenarioPresets.value.find((p) => p.asr === currentAsr.value && p.speaker === currentEngine.value)?.key ?? null,
+)
+
+async function applyPreset(preset: { key: string; title: string; asr: string | null; speaker: string | null }) {
+  if (applyingPreset.value || switchingAsr.value || switchingEngine.value) return
+  if (models.value?.asr_engines?.switching) {
+    const pending = models.value.asr_engines.pending || ''
+    window.toast?.(t('settings.asr.switching', pending) || `正在切换 ASR: ${pending}`, 'info')
+    return
+  }
+  applyingPreset.value = preset.key
+  try {
+    if (preset.asr && preset.asr !== currentAsr.value && asrEngines.value[preset.asr]?.available !== false) {
+      await switchAsrEngine(preset.asr)
+    }
+    if (preset.speaker && preset.speaker !== currentEngine.value && engines.value[preset.speaker]) {
+      await switchEngine(preset.speaker)
+      currentEngine.value = preset.speaker
+    }
+    models.value = await getModels()
+    window.toast?.(t('settings.preset.applied', { name: preset.title }), 'ok')
+  } catch (e) {
+    models.value = await getModels().catch(() => models.value)
+    window.toast?.(`${t('toast.error')}: ${e instanceof Error ? e.message : e}`, 'error')
+  } finally {
+    applyingPreset.value = null
+  }
+}
 
 const engineList = computed(() => {
   const order = ['campplus', 'eres2net', 'wespeaker']
@@ -112,6 +170,11 @@ async function load() {
     models.value = null
   }
   try {
+    externalAsr.value = await getExternalAsrSettings()
+  } catch {
+    externalAsr.value = null
+  }
+  try {
     llm.value = await getLlmStatus()
     llmSettings.value = await getLlmSettings()
   } catch {
@@ -159,6 +222,10 @@ async function pickAsr(key: string) {
   if (key === currentAsr.value || switchingAsr.value) return
   const info = asrEngines.value[key]
   if (info?.available === false) {
+    if (key === 'external_openai') {
+      showExternalAsrForm.value = true
+      return
+    }
     window.toast?.(info.install_hint || info.reason || (t('settings.asr.unavailable') || '当前环境不可用'), 'error')
     return
   }
@@ -207,7 +274,13 @@ async function saveLlmConfig() {
   if (!llmSettings.value) return
   try {
     savingLlm.value = true
-    await saveLlmSettings(llmSettings.value)
+    await saveLlmSettings({
+      ...llmSettings.value,
+      api_key: llmApiKey.value.trim() || undefined,
+      clear_api_key: clearLlmKey.value,
+    })
+    llmApiKey.value = ''
+    clearLlmKey.value = false
     llm.value = await getLlmStatus()
     llmSettings.value = await getLlmSettings()
     window.toast?.(t('settings.llm.savedPassive') || 'LLM 配置已保存，未发起连接测试', 'ok')
@@ -215,6 +288,63 @@ async function saveLlmConfig() {
     window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
   } finally {
     savingLlm.value = false
+  }
+}
+
+async function loadLlmModels() {
+  if (!llmSettings.value || loadingLlmModels.value) return
+  try {
+    loadingLlmModels.value = true
+    const res = await fetchLlmModels({
+      endpoint: llmSettings.value.endpoint,
+      api_key: llmApiKey.value.trim() || undefined,
+      allow_public: llmSettings.value.allow_public,
+      mock: llmSettings.value.mock,
+    })
+    llmModelOptions.value = res.models || []
+    if (llmModelOptions.value.length > 0) {
+      modelDropdownOpen.value = true
+      if (!llmSettings.value.model && llmModelOptions.value[0]) {
+        llmSettings.value.model = llmModelOptions.value[0]
+      }
+      window.toast?.(t('settings.llm.modelsLoaded', { count: llmModelOptions.value.length }), 'ok')
+    } else {
+      window.toast?.(t('settings.llm.modelsEmpty'), 'info')
+    }
+  } catch (e) {
+    window.toast?.(`${t('toast.error')}: ${e instanceof Error ? e.message : e}`, 'error')
+  } finally {
+    loadingLlmModels.value = false
+  }
+}
+
+async function saveExternalAsrConfig(activate = false) {
+  if (!externalAsr.value) return
+  try {
+    savingExternalAsr.value = true
+    externalAsr.value = await saveExternalAsrSettings({
+      base_url: externalAsr.value.base_url,
+      model: externalAsr.value.model || 'whisper-1',
+      language: externalAsr.value.language || '',
+      allow_public: externalAsr.value.allow_public,
+      api_key: externalAsrApiKey.value.trim() || undefined,
+      clear_api_key: clearExternalAsrKey.value,
+    })
+    externalAsrApiKey.value = ''
+    clearExternalAsrKey.value = false
+    if (activate && externalAsr.value.base_url) {
+      await switchAsrEngine('external_openai')
+      showExternalAsrForm.value = false
+      models.value = await getModels()
+      window.toast?.(t('settings.asr.switched', asrEngines.value['external_openai']?.name || 'External HTTP ASR'), 'ok')
+      return
+    }
+    models.value = await getModels()
+    window.toast?.(t('settings.asr.externalSaved'), 'ok')
+  } catch (e) {
+    window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
+  } finally {
+    savingExternalAsr.value = false
   }
 }
 
@@ -245,6 +375,16 @@ async function testLlmConfig() {
   if (!ok) return
   try {
     testingLlm.value = true
+    if (llmSettings.value) {
+      await saveLlmSettings({
+        ...llmSettings.value,
+        api_key: llmApiKey.value.trim() || undefined,
+        clear_api_key: clearLlmKey.value,
+      })
+      llmApiKey.value = ''
+      clearLlmKey.value = false
+      llmSettings.value = await getLlmSettings()
+    }
     llm.value = await testLlmConnection()
     window.toast?.(
       llm.value.available
@@ -276,13 +416,7 @@ function showLlmHelp() {
       'LocalAI   →  http://127.0.0.1:8080/v1',
       'vLLM      →  http://127.0.0.1:8000/v1    (自部署)',
       'OpenRouter / 自建反向代理 (OpenAI 协议)',
-      '',
-      '在 .env 中设置:',
-      '  LLM_ENABLED=true',
-      '  LLM_ENDPOINT=http://127.0.0.1:11434/v1',
-      '  LLM_MODEL=qwen2.5:1.5b',
-      '',
-      '重启 Matrix Live Diarizer 即生效。',
+      '在下方直接启用并保存即可实时生效，无需重启。',
     ].join('\n'),
     confirmText: t('btn.confirm') || '知道了',
     cancelText: t('btn.cancel') || '关闭',
@@ -299,13 +433,31 @@ onMounted(load)
       <h1 class="page-title"><EmText :text="t('view.settings.title')" /></h1>
       <p class="page-sub">{{ t('view.settings.sub') || '声纹引擎 / 本地 LLM / 历史存储' }}</p>
     </header>
-    <section class="capability-map" aria-labelledby="capability-title">
-      <div class="capability-intro"><span>HOW IT WORKS</span><h2 id="capability-title">{{ t('product.settings.capabilities') }}</h2><p>{{ t('product.settings.capabilitiesHint') }}</p></div>
-      <article><b>01</b><h3>{{ t('product.settings.transcription') }}</h3><p>{{ t('product.settings.transcriptionHint') }}</p></article>
-      <article><b>02</b><h3>{{ t('product.settings.diarization') }}</h3><p>{{ t('product.settings.diarizationHint') }}</p></article>
-      <article><b>03</b><h3>{{ t('product.settings.identity') }}</h3><p>{{ t('product.settings.identityHint') }}</p></article>
-    </section>
     <div class="set-grid">
+
+    <!-- 场景化推荐预设 -->
+    <div v-if="asrList.length && engineList.length" class="set-row preset-row">
+      <div class="l">
+        <span>{{ t('settings.preset.label') }}</span>
+        <em>PRESET</em>
+      </div>
+      <div class="d">{{ t('settings.preset.desc') }}</div>
+      <div class="preset-cards">
+        <button
+          v-for="p in scenarioPresets"
+          :key="p.key"
+          type="button"
+          class="preset-card"
+          :class="{ active: activePresetKey === p.key }"
+          :disabled="!!applyingPreset"
+          @click="applyPreset(p)"
+        >
+          <b>{{ p.title }}</b>
+          <small>{{ p.hint }}</small>
+          <span v-if="applyingPreset === p.key" class="pill">{{ t('settings.preset.applying') }}</span>
+        </button>
+      </div>
+    </div>
 
     <!-- ASR 引擎 -->
     <div class="set-row asr-row">
@@ -313,45 +465,93 @@ onMounted(load)
         <span>{{ t('settings.asr.label') || 'ASR 引擎' }}</span>
         <em>ASR</em>
       </div>
-      <div class="d">{{ t('settings.asr.desc') || '当前语音识别模型由后端 ASR_ENGINE 环境变量决定,修改后需重启服务。' }}</div>
+      <div class="d">{{ t('settings.asr.dynamicHint') || '点击可动态切换;新模型加载完成前继续使用旧 ASR' }}</div>
       <div class="eng-list compact">
         <div
           v-for="key in asrList"
           :key="key"
           class="eng-row"
-          :class="{ active: key === currentAsr, switching: key === switchingAsr, disabled: asrEngines[key]?.available === false }"
+          :class="{ active: key === currentAsr, switching: key === switchingAsr, disabled: asrEngines[key]?.available === false && key !== 'external_openai' }"
           @click="pickAsr(key)"
         >
-          <div class="radio" />
-          <div class="info">
-            <div class="n">{{ asrEngines[key]?.name || key }}</div>
-            <div class="m">
-              <b>{{ asrLanguages(asrEngines[key]) }}</b>
-              <span class="sep">·</span>
-              {{ asrEngines[key]?.supports_streaming ? (t('settings.asr.streaming') || '实时') : (t('settings.asr.offline') || '离线') }}
-              <span v-if="asrEngines[key]?.optional_dependency" class="sep">·</span>
-              <span v-if="asrEngines[key]?.optional_dependency">{{ asrEngines[key]?.optional_dependency }}</span>
-              <span v-if="asrEngines[key]?.available === false" class="sep">·</span>
-              <span v-if="asrEngines[key]?.available === false">{{ t('settings.asr.unavailable') || '不可用' }}</span>
-              <span v-if="!cachedAsr.has(key)" class="sep">·</span>
-              <span v-if="!cachedAsr.has(key)">{{ t('settings.asr.notCached') || '未加载' }}</span>
+          <div class="eng-row-head">
+            <div class="radio" />
+            <div class="info">
+              <div class="n">{{ asrEngines[key]?.name || key }}</div>
+              <div class="m">
+                <b>{{ asrLanguages(asrEngines[key]) }}</b>
+                <span class="sep">·</span>
+                {{ asrEngines[key]?.supports_streaming ? (t('settings.asr.streaming') || '实时') : (t('settings.asr.offline') || '离线') }}
+                <span v-if="asrEngines[key]?.available === false" class="sep">·</span>
+                <span v-if="asrEngines[key]?.available === false">{{ t('settings.asr.unavailable') || '不可用' }}</span>
+              </div>
+              <div class="m muted">{{ key === 'external_openai' && externalAsr?.base_url ? t('settings.asr.externalConfigured', { url: externalAsr.base_url }) : (asrEngines[key]?.available === false ? asrUnavailableMessage(asrEngines[key]) : asrDescription(asrEngines[key])) }}</div>
             </div>
-            <div class="m muted">{{ asrEngines[key]?.available === false ? asrUnavailableMessage(asrEngines[key]) : asrDescription(asrEngines[key]) }}</div>
-            <div class="m model-source">{{ t('product.settings.modelId') }}: {{ asrEngines[key]?.model || t('product.settings.modelIdUnavailable') }}</div>
-            <div class="m capability">{{ asrCapabilityNote(asrEngines[key]) }}</div>
+            <div class="eng-row-right">
+              <button
+                v-if="key === 'external_openai' && externalAsr"
+                type="button"
+                class="ext-cfg-btn"
+                @click.stop="showExternalAsrForm = !showExternalAsrForm"
+              >
+                {{ showExternalAsrForm ? t('settings.asr.externalConfigClose') : t('settings.asr.externalConfigBtn') }}
+              </button>
+              <span v-if="key === currentAsr" class="pill">{{ t('settings.asr.current') || '当前' }}</span>
+              <span v-else-if="key === switchingAsr" class="pill">{{ t('settings.asr.switchingShort') || '切换中' }}</span>
+            </div>
           </div>
-          <span v-if="key === currentAsr" class="pill">{{ t('settings.asr.current') || '当前' }}</span>
-          <span v-else-if="key === switchingAsr" class="pill">{{ t('settings.asr.switchingShort') || '切换中' }}</span>
+          <div
+            v-if="key === 'external_openai' && showExternalAsrForm && externalAsr"
+            class="ext-asr-inline"
+            @click.stop
+          >
+            <div class="llm-form">
+              <label class="full">
+                <span>{{ t('settings.asr.externalBaseUrl') }}</span>
+                <input v-model.trim="externalAsr.base_url" placeholder="http://127.0.0.1:8080/v1" />
+              </label>
+              <label>
+                <span>{{ t('settings.asr.externalModel') }}</span>
+                <input v-model.trim="externalAsr.model" placeholder="whisper-1" />
+              </label>
+              <label>
+                <span>{{ t('settings.asr.externalLanguage') }}</span>
+                <input v-model.trim="externalAsr.language" placeholder="zh / en" />
+              </label>
+              <label class="full">
+                <span>{{ t('settings.llm.apiKeyLabel') }}</span>
+                <input
+                  v-model="externalAsrApiKey"
+                  type="password"
+                  autocomplete="off"
+                  :placeholder="externalAsr.has_api_key ? t('settings.llm.apiKeySetPlaceholder') : t('settings.llm.apiKeyEmptyPlaceholder')"
+                />
+              </label>
+            </div>
+            <div class="llm-options llm-toggles">
+              <label>
+                <input v-model="externalAsr.allow_public" type="checkbox" />
+                <span>{{ t('settings.asr.externalAllowPublic') }}</span>
+              </label>
+              <label v-if="externalAsr.has_api_key">
+                <input v-model="clearExternalAsrKey" type="checkbox" />
+                <span>{{ t('settings.llm.clearApiKey') }}</span>
+              </label>
+            </div>
+            <div class="llm-options llm-actions">
+              <button class="btn primary sm" type="button" :disabled="savingExternalAsr || !externalAsr.base_url" @click="saveExternalAsrConfig(true)">
+                {{ savingExternalAsr ? (t('settings.llm.saving') || '保存中…') : t('settings.asr.externalSaveAndUse') }}
+              </button>
+              <button class="btn ghost sm" type="button" :disabled="savingExternalAsr" @click="saveExternalAsrConfig(false)">
+                {{ t('settings.asr.externalSave') }}
+              </button>
+            </div>
+          </div>
         </div>
         <div v-if="asrList.length === 0" class="empty">
           {{ t('settings.engine.loading') }}
         </div>
       </div>
-      <div class="config-hint">
-        <code>ASR_ENGINE={{ currentAsr }}</code>
-        <span>{{ t('settings.asr.dynamicHint') || '点击可动态切换;新模型加载完成前继续使用旧 ASR' }}</span>
-      </div>
-      <p class="run-provenance-hint">{{ t('product.settings.futureRunsHint') }}</p>
     </div>
 
     <!-- 声纹引擎 -->
@@ -379,12 +579,7 @@ onMounted(load)
               <span class="sep">·</span>
               {{ engineDescription(engines[key]) }}
             </div>
-            <div class="m model-source">{{ t('product.settings.modelId') }}: {{ engines[key]?.model || t('product.settings.modelIdUnavailable') }}</div>
           </div>
-          <div
-            class="swatch"
-            :style="{ background: ['#FF6B35', '#4ECDC4', '#D4A574', '#C589E8', '#7BC96F'][Object.keys(engines).indexOf(key) % 5] }"
-          />
           <span v-if="key === currentEngine" class="pill">{{ t('settings.asr.current') || '当前' }}</span>
           <span v-else-if="key === switchingEngine" class="pill">{{ t('settings.asr.switchingShort') || '切换中' }}</span>
         </div>
@@ -392,7 +587,6 @@ onMounted(load)
           {{ t('settings.engine.loading') }}
         </div>
       </div>
-      <p class="run-provenance-hint">{{ t('product.settings.voiceSuggestionHint') }}</p>
     </div>
 
     <!-- LLM -->
@@ -433,17 +627,57 @@ onMounted(load)
             <option v-for="p in llmProviders" :key="p.key" :value="p.key">{{ p.label }}</option>
           </select>
         </label>
-        <label>
+        <label class="model-field">
           <span>Model</span>
-          <input v-model.trim="llmSettings.model" placeholder="qwen2.5:1.5b" />
+          <div class="model-picker">
+            <div class="model-combo">
+              <input
+                v-model.trim="llmSettings.model"
+                :title="llmSettings.model"
+                placeholder="qwen2.5:1.5b"
+                @focus="llmModelOptions.length && (modelDropdownOpen = true)"
+                @blur="modelDropdownOpen = false"
+              />
+              <button
+                v-if="llmModelOptions.length"
+                type="button"
+                class="combo-arrow"
+                tabindex="-1"
+                @mousedown.prevent="modelDropdownOpen = !modelDropdownOpen"
+              >▾</button>
+              <ul v-if="modelDropdownOpen && llmModelOptions.length" class="model-dropdown">
+                <li
+                  v-for="m in llmModelOptions"
+                  :key="m"
+                  :title="m"
+                  :class="{ active: m === llmSettings.model }"
+                  @mousedown.prevent="llmSettings.model = m; modelDropdownOpen = false"
+                >{{ m }}</li>
+              </ul>
+            </div>
+            <button
+              type="button"
+              class="btn ghost sm"
+              :disabled="loadingLlmModels || !llmSettings.endpoint"
+              @click="loadLlmModels"
+            >
+              {{ loadingLlmModels ? t('settings.llm.loadingModels') : t('settings.llm.loadModels') }}
+            </button>
+          </div>
         </label>
         <label class="full">
           <span>Endpoint</span>
           <input v-model.trim="llmSettings.endpoint" placeholder="http://127.0.0.1:11434/v1" />
         </label>
-        <div class="llm-secret-note">
-          {{ llmSettings.has_api_key ? t('settings.llm.keyFromEnv') : t('settings.llm.keyEnvHint') }}
-        </div>
+        <label class="full">
+          <span>{{ t('settings.llm.apiKeyLabel') }}</span>
+          <input
+            v-model="llmApiKey"
+            type="password"
+            autocomplete="off"
+            :placeholder="llmSettings.has_api_key ? t('settings.llm.apiKeySetPlaceholder') : t('settings.llm.apiKeyEmptyPlaceholder')"
+          />
+        </label>
       </div>
       <div class="llm-options llm-toggles">
         <label>
@@ -453,6 +687,10 @@ onMounted(load)
         <label>
           <input v-model="llmSettings.mock" type="checkbox" />
           <span>{{ t('settings.llm.mock') || 'Mock 模式' }}</span>
+        </label>
+        <label v-if="llmSettings.has_api_key">
+          <input v-model="clearLlmKey" type="checkbox" />
+          <span>{{ t('settings.llm.clearApiKey') }}</span>
         </label>
       </div>
       <div class="llm-options llm-actions">
@@ -483,25 +721,13 @@ onMounted(load)
         </button>
       </div>
       <div v-if="llm.error" class="llm-error">{{ llm.error }}</div>
-      <div class="llm-status">
-        <span>{{ t('settings.llm.statusLabel') }}</span>
-        <b v-if="llm.available === true" class="on">{{ t('settings.llm.statusAvail') }}</b>
-        <b v-else-if="llm.available === false" class="off">{{ t('settings.llm.statusUnavailable') }}</b>
-        <b v-else class="off">{{ t('settings.llm.statusNeverTested') }}</b>
-        <span v-if="llm.model" class="model">· {{ llm.model }}</span>
-        <span class="model">· {{ llm.config_source || 'env' }}</span>
-        <span v-if="llm.last_tested_at" class="model">· {{ t('settings.llm.lastTested', formatTestedAt(llm.last_tested_at)) }}</span>
-      </div>
     </div>
 
     <!-- About -->
-    <div class="set-row">
+    <div class="set-row about-row">
       <div class="l"><EmText :text="t('view.settings.about')" /></div>
       <div class="about">
-        <span>{{ t('settings.about.text') }}</span><br />
-        <a href="/docs" target="_blank" rel="noopener">{{ t('settings.about.docs') }}</a>
-        &nbsp;·&nbsp;
-        <a href="/health" target="_blank" rel="noopener">Health →</a>
+        <span>{{ t('settings.about.text') }}</span>
       </div>
     </div>
     </div>
@@ -516,20 +742,40 @@ onMounted(load)
 </template>
 
 <style scoped>
-.capability-map{display:grid;grid-template-columns:1.25fr repeat(3,1fr);gap:1px;margin:0 0 34px;border:1px solid var(--border);background:var(--border);border-radius:10px;overflow:hidden}.capability-map>*{background:var(--ink-2);padding:20px}.capability-intro span,.capability-map article>b{color:var(--amber);font:9px var(--mono);letter-spacing:.12em}.capability-intro h2{font:22px var(--serif);margin:8px 0}.capability-map h3{font-size:13px;margin:10px 0 5px}.capability-map p{color:var(--text-3);font-size:11px;line-height:1.55}@media(max-width:900px){.capability-map{grid-template-columns:1fr 1fr}}@media(max-width:560px){.capability-map{grid-template-columns:1fr}}
+.advanced-engines{margin-top:10px}.advanced-engines>summary{cursor:pointer;padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);font:11px var(--mono);color:var(--text-2);user-select:none}.advanced-engines>summary:hover{border-color:var(--amber);color:var(--text)}.advanced-engines[open]>summary{margin-bottom:10px;border-color:var(--amber);color:var(--amber)}
+.preset-row{grid-column:1 / -1}.preset-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:8px}.preset-card{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--ink-3);text-align:left;cursor:pointer;transition:border-color .15s,background .15s}.preset-card:hover{border-color:var(--amber)}.preset-card.active{border-color:var(--amber);background:var(--amber-soft)}.preset-card b{font-size:13px;color:var(--text)}.preset-card small{font-size:11px;color:var(--text-3);line-height:1.45}@media(max-width:760px){.preset-cards{grid-template-columns:1fr}}
+.eng-row-head{grid-column:1 / -1;display:flex;align-items:center;gap:14px;width:100%}.eng-row-head .info{flex:1;min-width:0}.eng-row-right{display:flex;align-items:center;gap:8px}.ext-cfg-btn{padding:6px 12px;border:1px solid rgba(255,107,53,.55);border-radius:6px;background:var(--amber-soft);color:var(--amber);font:11px var(--mono);cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}.ext-cfg-btn:hover{border-color:var(--amber);background:rgba(255,107,53,.22)}.ext-asr-inline{grid-column:1 / -1;margin-top:4px;padding-top:12px;border-top:1px solid var(--border-soft);width:100%;cursor:default}
+.ext-asr-hint{margin:0 0 10px;font-size:12px;color:var(--text-3)}
+.model-picker{display:flex;gap:8px;align-items:center}
+.model-combo{position:relative;flex:1;min-width:0;display:flex;align-items:center}
+.model-combo input{width:100%;padding-right:28px}
+.combo-arrow{position:absolute;right:6px;width:22px;height:22px;display:grid;place-items:center;color:var(--text-3);font-size:12px;cursor:pointer}
+.combo-arrow:hover{color:var(--text)}
+.model-dropdown{position:absolute;left:auto;right:0;top:calc(100% + 4px);z-index:20;min-width:100%;width:max-content;max-width:min(420px,76vw);max-height:240px;overflow-y:auto;list-style:none;margin:0;padding:4px;background:var(--ink-2);border:1px solid var(--border);border-radius:7px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+.model-dropdown li{padding:7px 10px;border-radius:5px;font:12px var(--mono);color:var(--text-2);cursor:pointer;word-break:break-word}
+.model-dropdown li:hover,.model-dropdown li.active{background:var(--amber-soft);color:var(--amber)}
+.model-picker>button{white-space:nowrap;flex-shrink:0}
 .set-wrap { padding: 32px 48px 48px; }
 .set-head { padding-bottom: 24px; border-bottom: 1px solid var(--border); margin-bottom: 0; }
 /* Page title styles are shared through components.css. */
 .set-grid {
   display: grid;
-  grid-template-columns: 1.6fr 1fr 1fr;
-  grid-auto-rows: auto;
+  grid-template-columns: 1.15fr 1fr;
+  align-items: start;
   gap: 16px;
 }
 .set-grid .set-row { background: var(--ink-2); border: 1px solid var(--border-soft); border-radius: 8px; padding: 22px 24px; }
-/* 声纹引擎 (第 1 个 set-row): 占左 1 列, 跨 2 行 (引擎列表高度自适应) */
-.set-grid .set-row.engine-row,
-.set-grid .set-row.asr-row { grid-row: span 2; }
+.set-grid .set-row.asr-row { grid-column: 1; }
+.set-grid .set-row.engine-row { grid-column: 1; }
+.set-grid .set-row.llm-row { grid-column: 2; grid-row: 2; }
+.set-grid .set-row.about-row { grid-column: 2; grid-row: 3; }
+@media (max-width: 1080px) {
+  .set-grid { grid-template-columns: 1fr; }
+  .set-grid .set-row.asr-row,
+  .set-grid .set-row.engine-row,
+  .set-grid .set-row.llm-row,
+  .set-grid .set-row.about-row { grid-column: 1; grid-row: auto; }
+}
 .set-row { padding: 22px 24px; background: var(--ink-2); }
 .set-row + .set-row { border-top: 1px solid var(--border-soft); }
 .set-row .l {

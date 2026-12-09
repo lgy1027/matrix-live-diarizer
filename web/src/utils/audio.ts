@@ -1,25 +1,67 @@
-// 音频工具: Float32 → Int16LE, RMS, AudioContext 启动, 实时降采样
-export function floatToInt16(f32: Float32Array): Int16Array {
-  const i16 = new Int16Array(f32.length)
-  for (let i = 0; i < f32.length; i++) {
-    const s = Math.max(-1, Math.min(1, f32[i]))
-    i16[i] = s < 0 ? s * 0x8000 : s * 0x7fff
+// 浏览器麦克风采集 + AudioWorkletNode 优先（退化回 ScriptProcessor）+ 降采样工具
+
+export interface MicHandle {
+  stream: MediaStream
+  audioCtx: AudioContext
+  source: MediaStreamAudioSourceNode
+  processor: ScriptProcessorNode | AudioWorkletNode
+  actualSampleRate: number
+  onFrame: (cb: (samples: Float32Array) => void) => void
+  stop: () => void
+}
+
+const WORKLET_CODE = `
+class MatrixPcmProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this._buf = new Float32Array(2048)
+    this._offset = 0
   }
-  return i16
+  process(inputs) {
+    const input = inputs[0] && inputs[0][0]
+    if (!input) return true
+    let i = 0
+    while (i < input.length) {
+      const space = this._buf.length - this._offset
+      const take = Math.min(space, input.length - i)
+      this._buf.set(input.subarray(i, i + take), this._offset)
+      this._offset += take
+      i += take
+      if (this._offset >= this._buf.length) {
+        const out = this._buf
+        this.port.postMessage(out, [out.buffer])
+        this._buf = new Float32Array(2048)
+        this._offset = 0
+      }
+    }
+    return true
+  }
+}
+registerProcessor('matrix-pcm-processor', MatrixPcmProcessor)
+`
+
+export function floatToInt16(f: Float32Array): Int16Array {
+  const i = new Int16Array(f.length)
+  for (let k = 0; k < f.length; k++) {
+    const s = Math.max(-1, Math.min(1, f[k]))
+    i[k] = s < 0 ? s * 0x8000 : s * 0x7fff
+  }
+  return i
 }
 
-export function rms(f32: Float32Array): number {
-  let s = 0
-  for (let i = 0; i < f32.length; i++) s += f32[i] * f32[i]
-  return Math.sqrt(s / f32.length)
+export function rms(f: Float32Array): number {
+  let sum = 0
+  for (let k = 0; k < f.length; k++) sum += f[k] * f[k]
+  return Math.sqrt(sum / Math.max(1, f.length))
 }
 
-// bug-fix: 部分浏览器(Mac Chrome)忽略 AudioContext({sampleRate:16000}) 强制参数,
-// 实际采样率是 48000/44100。后端按 16kHz 解析样本,音频会被加速 3 倍播放,ASR 识别率暴跌。
-// 这里做实时降采样到 16k:整数比例(48k→16k=3)走窗口均值低通抽取;
-// 非整数比例(44.1k→16k=2.75625)用线性插值,避免尾部越界静音。
+/**
+ * 线性插值实时降采样 (例如 48000 Hz → 16000 Hz)
+ * 浏览器常忽略 AudioContext({sampleRate: 16000}) 而使用硬件 48kHz,
+ * 直接把 48k 数据当 16k 发给服务端会让音频变慢 3 倍,ASR 完全无法识别。
+ */
 export function resampleTo16k(input: Float32Array, fromRate: number): Float32Array {
-  if (fromRate === 16000 || fromRate < 16000) return input  // 已是 16k 或更低,直接返回
+  if (fromRate === 16000 || fromRate < 16000) return input
   const ratio = fromRate / 16000
   const outLen = Math.floor(input.length / ratio)
   const out = new Float32Array(outLen)
@@ -35,7 +77,6 @@ export function resampleTo16k(input: Float32Array, fromRate: number): Float32Arr
     }
     return out
   }
-  // 非整数比例:线性插值;末点 clamp 到最后一个输入样本,避免 idx+1 越界。
   for (let i = 0; i < outLen; i++) {
     const srcPos = i * ratio
     const idx = Math.floor(srcPos)
@@ -47,27 +88,55 @@ export function resampleTo16k(input: Float32Array, fromRate: number): Float32Arr
   return out
 }
 
-export interface MicHandle {
-  stream: MediaStream
-  audioCtx: AudioContext
-  source: MediaStreamAudioSourceNode
-  processor: ScriptProcessorNode
-  actualSampleRate: number   // 浏览器实际采样率(可能不等于 16000)
-  stop: () => void
+export interface StartMicOpts {
+  includeSystemAudio?: boolean
 }
 
-export async function startMic(): Promise<MicHandle> {
+export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    const secure = typeof window !== 'undefined' ? window.isSecureContext : true
+    throw new Error(
+      secure
+        ? '当前浏览器不支持麦克风采集 (mediaDevices.getUserMedia 不可用)'
+        : '浏览器禁用非安全上下文的麦克风采集，请改用 https:// 或 http://127.0.0.1 访问',
+    )
+  }
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       channelCount: 1,
-      // 注意:sampleRate 在 constraints 里只是 hint, 浏览器经常忽略
-      sampleRate: 16000,
       echoCancellation: true,
       noiseSuppression: true,
     },
   })
+  let sysStream: MediaStream | null = null
+  if (opts?.includeSystemAudio) {
+    if (!navigator.mediaDevices.getDisplayMedia) {
+      stream.getTracks().forEach((t) => t.stop())
+      throw new Error('当前浏览器不支持采集系统/标签页音频')
+    }
+    try {
+      sysStream = await navigator.mediaDevices.getDisplayMedia({
+        audio: true,
+        video: true,
+      })
+      // 仅需音频轨，立即释放视频轨
+      sysStream.getVideoTracks().forEach((t) => t.stop())
+      if (!sysStream.getAudioTracks().length) {
+        sysStream.getTracks().forEach((t) => t.stop())
+        stream.getTracks().forEach((t) => t.stop())
+        throw new Error('未检测到共享音频，请在弹窗中勾选“分享音频/系统声音”')
+      }
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop())
+      sysStream?.getTracks().forEach((t) => t.stop())
+      throw err
+    }
+  }
   // 即使传 sampleRate:16000,部分浏览器(尤其 Mac Chrome)仍用 48000
   const audioCtx = new AudioContext({ sampleRate: 16000 })
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {})
+  }
   const actualSampleRate = audioCtx.sampleRate
   if (actualSampleRate !== 16000) {
     console.warn(
@@ -75,8 +144,72 @@ export async function startMic(): Promise<MicHandle> {
     )
   }
   const source = audioCtx.createMediaStreamSource(stream)
+  const sysSource = sysStream ? audioCtx.createMediaStreamSource(sysStream) : null
+  const stopAllStreams = () => {
+    stream.getTracks().forEach((t) => t.stop())
+    sysStream?.getTracks().forEach((t) => t.stop())
+  }
+
+  let frameCb: ((samples: Float32Array) => void) | null = null
+  let workletUrl: string | null = null
+
+  if (
+    typeof AudioWorkletNode !== 'undefined' &&
+    audioCtx.audioWorklet &&
+    typeof URL !== 'undefined' &&
+    typeof Blob !== 'undefined'
+  ) {
+    try {
+      workletUrl = URL.createObjectURL(
+        new Blob([WORKLET_CODE], { type: 'application/javascript' }),
+      )
+      await audioCtx.audioWorklet.addModule(workletUrl)
+      const worklet = new AudioWorkletNode(audioCtx, 'matrix-pcm-processor')
+      worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+        if (frameCb && ev.data) frameCb(ev.data)
+      }
+      source.connect(worklet)
+      sysSource?.connect(worklet)
+      worklet.connect(audioCtx.destination)
+      return {
+        stream,
+        audioCtx,
+        source,
+        processor: worklet,
+        actualSampleRate,
+        onFrame: (cb) => {
+          frameCb = cb
+        },
+        stop: () => {
+          frameCb = null
+          worklet.port.onmessage = null
+          worklet.disconnect()
+          source.disconnect()
+          sysSource?.disconnect()
+          stopAllStreams()
+          if (workletUrl) {
+            URL.revokeObjectURL(workletUrl)
+            workletUrl = null
+          }
+          if (audioCtx.state !== 'closed') {
+            void audioCtx.close().catch(() => {})
+          }
+        },
+      }
+    } catch {
+      if (workletUrl) {
+        URL.revokeObjectURL(workletUrl)
+        workletUrl = null
+      }
+    }
+  }
+
   const processor = audioCtx.createScriptProcessor(2048, 1, 1)
+  processor.onaudioprocess = (ev) => {
+    if (frameCb) frameCb(ev.inputBuffer.getChannelData(0))
+  }
   source.connect(processor)
+  sysSource?.connect(processor)
   processor.connect(audioCtx.destination)
   return {
     stream,
@@ -84,11 +217,19 @@ export async function startMic(): Promise<MicHandle> {
     source,
     processor,
     actualSampleRate,
+    onFrame: (cb) => {
+      frameCb = cb
+    },
     stop: () => {
+      frameCb = null
+      processor.onaudioprocess = null
       processor.disconnect()
       source.disconnect()
-      stream.getTracks().forEach((t) => t.stop())
-      audioCtx.close()
+      sysSource?.disconnect()
+      stopAllStreams()
+      if (audioCtx.state !== 'closed') {
+        void audioCtx.close().catch(() => {})
+      }
     },
   }
 }

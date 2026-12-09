@@ -1,33 +1,14 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { useRoute } from 'vue-router'
-import { useI18n } from 'vue-i18n'
-import { useLiveStore } from '../stores/live'
 import { useAuthStore } from '../stores/auth'
 import LangSwitch from './LangSwitch.vue'
 import UserMenu from './UserMenu.vue'
 
-const route = useRoute()
-const { t } = useI18n()
-const live = useLiveStore()
 const auth = useAuthStore()
-
-// SPA v3: 顶栏左侧 只在 Live 录音且有 sessionTitle 时显示 (取代之前的"实时 · 实时转写"重复 crumb)
-// 其他 view 顶栏左侧留空 (侧栏 4 个图标已是导航)
-const sub = computed(() => {
-  if (route.name === 'live' && live.sessionTitle) return live.sessionTitle
-  return null
-})
 </script>
 
 <template>
   <header class="bar">
-    <div class="left">
-      <span v-if="sub" class="session-tag">
-        <span class="dot" />
-        <span id="crumbSub">{{ sub }}</span>
-      </span>
-    </div>
+    <div class="left" />
     <div class="right">
       <UserMenu v-if="auth.isLoggedIn" />
       <LangSwitch />

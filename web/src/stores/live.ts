@@ -35,6 +35,7 @@ export const useLiveStore = defineStore('live', () => {
   const refinementJobId = ref<string | null>(null)
   const wsState = ref<WsState>('idle')
   const rec = ref(false)
+  const finalizing = ref(false)
   const recRMS = ref(0)
   const recStart = ref(0)
   const recTimer = ref(0)
@@ -43,19 +44,25 @@ export const useLiveStore = defineStore('live', () => {
   // 友好名:Spk_xxx → Speaker N (N 按会话内首次出现的顺序)
   // 同会话内稳定:同一个 Spk_xxx 始终映射到同一个 N
   const sessionSpeakers = ref<Map<string, number>>(new Map())
-  const recent = ref<{ id: string; title?: string; original_filename?: string; source: string; duration_sec: number | null; created_at: string }[]>([])
 
   const segCount = computed(() => segments.value.length)
   const spkCount = computed(() => speakers.value.size)
-  // bug-fix: 不要用 computed 包 Date.now() — Vue 永远认为依赖未变,返回首次缓存值
-  // 模板里直接 {{ fmtTime(live.recTimer) }} 即可,recTimer 由 setInterval 自己推进
   const recTick = () => rec.value ? Math.floor((Date.now() - recStart.value) / 1000) : 0
 
   let mic: MicHandle | null = null
   let ws: LiveWs | null = null
-  let rafId: number | null = null
   let timerId: ReturnType<typeof setInterval> | null = null
   let segSeq = 0
+  let finalizeResolver: (() => void) | null = null
+  const pendingTimeouts = new Set<number>()
+
+  function startTypewriter(target: LiveSegment, fullText: string, _startFrom = 0) {
+    if (target.typewriterId) {
+      clearTimeout(target.typewriterId)
+      target.typewriterId = undefined
+    }
+    target.displayed = fullText
+  }
 
   function registerSpeaker(speaker: string) {
     if (!speaker) return
@@ -75,6 +82,11 @@ export const useLiveStore = defineStore('live', () => {
       if (m.type === 'meeting_finalized') {
         refinementStatus.value = m.refinement_status
         refinementJobId.value = m.job_id || null
+        if (finalizeResolver) {
+          const resolve = finalizeResolver
+          finalizeResolver = null
+          resolve()
+        }
       }
       return
     }
@@ -100,11 +112,23 @@ export const useLiveStore = defineStore('live', () => {
         seq,
         time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       })
-      // 5s 超时兜底(超过则置为 timeout,UI 折叠)
-      window.setTimeout(() => {
+      // 8s 超时兜底(超过则置为 timeout,UI 折叠)
+      const tid = window.setTimeout(() => {
+        pendingTimeouts.delete(tid)
         const ph = segments.value.find(s => s.seq === seq && s.status === 'transcribing')
-        if (ph) ph.status = 'timeout'
-      }, 5000)
+        if (ph && !ph.text) ph.status = 'timeout'
+      }, 8000)
+      pendingTimeouts.add(tid)
+      return
+    }
+    // 局部预览: 说话满 1.1s 起每秒推送当前缓冲的识别预览
+    if ('type' in m && m.type === 'partial') {
+      const ph = segments.value.find(s => (s.status === 'transcribing' || s.status === 'timeout') && s.seq === m.seq)
+      if (ph && m.text) {
+        ph.status = 'transcribing'
+        ph.text = m.text
+        ph.displayed = m.text
+      }
       return
     }
     if ('speaker' in m && m.speaker === 'SYSTEM') {
@@ -133,21 +157,7 @@ export const useLiveStore = defineStore('live', () => {
         placeholder.isFinal = asr.is_final
         placeholder.speakerState = asr.speaker_state
         if (typeof asr.score === 'number') placeholder.score = asr.score
-        // 启动打字机
-        const fullText = asr.text
-        let i = 0
-        const tick = () => {
-          if (i >= fullText.length) {
-            placeholder.displayed = fullText
-            placeholder.typewriterId = undefined
-            return
-          }
-          i++
-          placeholder.displayed = fullText.slice(0, i)
-          placeholder.typewriterId = window.setTimeout(tick, 50)
-        }
-        tick()
-        // speakers Map 更新已在方法顶部统一处理(避免重复逻辑)
+        startTypewriter(placeholder, asr.text, 0)
         return
       }
       // 服务端已经做过 get_incremental_text(),这里 asr.text 是增量(不是完整文本)
@@ -192,30 +202,27 @@ export const useLiveStore = defineStore('live', () => {
         segments.value.push(target)
       }
 
-      // 启动打字机:从 target.displayed.length 开始,50ms 一字
-      // 注: target.text 是完整累积,打字机从已显示位置继续显示到末尾
       const fullText = target.text
       const startFrom = Math.min(target.displayed.length, fullText.length)
-      const tick = (i: number) => {
-        if (i >= fullText.length) {
-          target.displayed = fullText
-          target.typewriterId = undefined
-          return
-        }
-        target.displayed = fullText.slice(0, i + 1)
-        target.typewriterId = window.setTimeout(() => tick(i + 1), 50)
-      }
-      if (startFrom < fullText.length) {
-        tick(startFrom)
-      } else {
-        target.displayed = fullText
-      }
+      startTypewriter(target, fullText, startFrom)
     }
   }
 
   // 说话人手动覆盖:session 内本地生效,刷新重置
   // 不持久化到数据库,跟"实时显示"对齐
   const speakerOverride = ref<Map<number, string>>(new Map())
+
+  function renameSpeakerGlobal(rawSpeaker: string, newName: string) {
+    const clean = newName.trim()
+    if (!rawSpeaker || !clean) return
+    const next = new Map(speakerOverride.value)
+    for (const seg of segments.value) {
+      if (seg.speaker === rawSpeaker) {
+        next.set(seg.id, clean)
+      }
+    }
+    speakerOverride.value = next
+  }
 
   function renameSegmentSpeaker(segId: number, newName: string) {
     if (!newName) return
@@ -265,8 +272,9 @@ export const useLiveStore = defineStore('live', () => {
     return b.slice(i)
   }
 
-  async function startRec() {
+  async function startRec(initialTitle?: string, opts?: { includeSystemAudio?: boolean }) {
     if (rec.value) return
+    sessionTitle.value = initialTitle?.trim() || null
     sessionId.value = null
     refinementStatus.value = 'idle'
     refinementJobId.value = null
@@ -274,30 +282,35 @@ export const useLiveStore = defineStore('live', () => {
     segments.value = []
     speakers.value = new Map()
     sessionSpeakers.value = new Map()
+    speakerOverride.value = new Map()
     segSeq = 0
     recStart.value = Date.now()
     rec.value = true
     try {
-      mic = await startMic()
+      const handle = await startMic({ includeSystemAudio: opts?.includeSystemAudio })
+      if (!rec.value) {
+        handle.stop()
+        return
+      }
+      mic = handle
       // bug-fix: 浏览器可能忽略 sampleRate:16000,实际 48kHz — 实时降采样到 16kHz
       const fromRate = mic.actualSampleRate
       const needResample = fromRate !== 16000
       if (needResample) {
         console.info(`[live] 降采样 ${fromRate}→16000 Hz`)
       }
-      mic.processor.onaudioprocess = (ev) => {
+      mic.onFrame((inp) => {
         if (!mic) return
-        const inp = ev.inputBuffer.getChannelData(0)
         recRMS.value = rms(inp)
-        // RMS 在原始 48k 上算更准(不会被降采样平滑掉);但为了一致性,降采样后再算也可
         const pcm16k = needResample ? resampleTo16k(inp, fromRate) : inp
         const i16 = floatToInt16(pcm16k)
         ws?.sendAudio(i16)
-      }
+      })
       // 启动 WS
       ws = new LiveWs({
         clientId: clientId.value,
         token: auth.token || '',
+        initialTitle: sessionTitle.value || undefined,
         onMessage,
         onState: (s) => {
           wsState.value = s
@@ -308,7 +321,13 @@ export const useLiveStore = defineStore('live', () => {
           }
         },
         onClose: (code) => {
+          if (finalizeResolver) {
+            const resolve = finalizeResolver
+            finalizeResolver = null
+            resolve()
+          }
           if (code === 4401) {
+            stopRec()
             auth.clear()
             router.push({ name: 'login', query: { next: '/live' } })
           }
@@ -321,12 +340,15 @@ export const useLiveStore = defineStore('live', () => {
         },
         onReconnected: () => {
           // 重连后服务端会话状态可能与本地不同步,重置避免增量文本串接错乱
-          for (const s of segments.value) {
-            if (s.typewriterId) clearTimeout(s.typewriterId)
-          }
+          clearTypewriters()
+          sessionId.value = null
+          sessionTitle.value = null
+          refinementStatus.value = 'idle'
+          refinementJobId.value = null
           segments.value = []
           speakers.value = new Map()
           sessionSpeakers.value = new Map()
+          speakerOverride.value = new Map()
           segSeq = 0
           window.toast?.(i18n.global.t('live.reconnected'), 'ok')
         },
@@ -337,7 +359,6 @@ export const useLiveStore = defineStore('live', () => {
       ws.connect()
       // 启动 timer
       timerId = setInterval(() => { recTimer.value = recTick() }, 1000)
-      rafId = requestAnimationFrame(drawWave)
     } catch (e) {
       window.toast?.(`${e instanceof Error ? e.message : String(e)}`, 'error')
       stopRec()
@@ -346,11 +367,55 @@ export const useLiveStore = defineStore('live', () => {
 
   function stopRec() {
     rec.value = false
-    if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null }
+    finalizing.value = false
+    if (finalizeResolver) {
+      const resolve = finalizeResolver
+      finalizeResolver = null
+      resolve()
+    }
+    clearTypewriters()
+    // 停录后清理未拿到结果的占位行(正在识别/超时/过期),避免"已停止却一直显示正在识别…"
+    segments.value = segments.value
+      .filter((s) => {
+        if (s.status === 'transcribing' || s.status === 'stale' || s.status === 'timeout') {
+          return Boolean(s.text && s.text.trim())
+        }
+        return true
+      })
+      .map((s) => (s.status === 'transcribing' ? { ...s, status: 'normal' as const } : s))
     if (timerId) { clearInterval(timerId); timerId = null }
     if (mic) { mic.stop(); mic = null }
     if (ws) { ws.close(); ws = null }
     recRMS.value = 0
+  }
+
+  async function finishRec(): Promise<string | null> {
+    if (!rec.value) return sessionId.value
+    rec.value = false
+    if (timerId) { clearInterval(timerId); timerId = null }
+    if (mic) { mic.stop(); mic = null }
+    recRMS.value = 0
+    if (!ws || wsState.value !== 'live') {
+      stopRec()
+      return sessionId.value
+    }
+    finalizing.value = true
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (finalizeResolver) {
+          finalizeResolver = null
+          resolve()
+        }
+      }, 6000)
+      finalizeResolver = () => {
+        window.clearTimeout(timer)
+        resolve()
+      }
+      ws?.sendStop()
+    })
+    const id = sessionId.value
+    stopRec()
+    return id
   }
 
   function rename(title: string) {
@@ -370,6 +435,8 @@ export const useLiveStore = defineStore('live', () => {
   // 重置 segments 前若不清,被丢弃的 segment 闭包仍持有定时器并继续自调度,
   // 在已不渲染的 store 数据上空转(每段最多 text.length × 50ms,长转写十余秒)。
   function clearTypewriters() {
+    for (const tid of pendingTimeouts) clearTimeout(tid)
+    pendingTimeouts.clear()
     for (const s of segments.value) {
       if (s.typewriterId) {
         clearTimeout(s.typewriterId)
@@ -386,17 +453,6 @@ export const useLiveStore = defineStore('live', () => {
     console.info('[live] 转写视图已清空(服务端会话不受影响)')
   }
 
-  // 简化: 用历史 RMS 数组驱动伪波形 (50 段)
-  const waveHist = ref<number[]>(Array(80).fill(0))
-  function drawWave() {
-    if (!rec.value) return
-    const arr = waveHist.value
-    arr.shift()
-    arr.push(recRMS.value * 6)  // 放大便于显示
-    waveHist.value = [...arr]
-    rafId = requestAnimationFrame(drawWave)
-  }
-
   return {
     clientId,
     sessionId,
@@ -405,21 +461,22 @@ export const useLiveStore = defineStore('live', () => {
     refinementJobId,
     wsState,
     rec,
+    finalizing,
     recRMS,
     recTimer,
     segments,
     speakers,
     sessionSpeakers,
-    recent,
     segCount,
     spkCount,
-    waveHist,
     speakerOverride,
     startRec,
+    finishRec,
     stopRec,
     rename,
     clearTranscript,
     getDisplayName,
+    renameSpeakerGlobal,
     renameSegmentSpeaker,
     revertSegmentRename,
     mergeSegmentSpeaker,

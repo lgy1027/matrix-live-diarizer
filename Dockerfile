@@ -35,7 +35,16 @@ COPY requirements.txt .
 # Docker 已在上一步固定安装 CPU 版 PyTorch,这里过滤掉 torch 相关行,
 # 避免 pip wheel 重新解析到 CUDA 依赖或重复下载大包。
 RUN awk 'BEGIN{IGNORECASE=1} !/^(torch|torchvision|torchaudio)([<>=~! ].*)?$/' requirements.txt > requirements.docker.txt \
-    && pip wheel --wheel-dir /wheels -r requirements.docker.txt
+    && printf 'torch==%s+cpu\ntorchvision==%s+cpu\ntorchaudio==%s+cpu\n' \
+        "${TORCH_VERSION}" "${TORCHVISION_VERSION}" "${TORCHAUDIO_VERSION}" \
+        > /tmp/torch-constraints.txt \
+    && pip download --no-deps --dest /wheels \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${TORCHAUDIO_VERSION}" \
+        --index-url https://download.pytorch.org/whl/cpu \
+    && pip wheel --find-links /wheels --constraint /tmp/torch-constraints.txt \
+        --wheel-dir /wheels -r requirements.docker.txt
 
 # ---------- Stage 2: frontend ----------
 FROM node:20-alpine AS frontend-builder
@@ -77,12 +86,11 @@ COPY requirements.txt /app/requirements.txt
 COPY --from=builder /wheels /wheels
 RUN awk 'BEGIN{IGNORECASE=1} !/^(torch|torchvision|torchaudio)([<>=~! ].*)?$/' /app/requirements.txt > /app/requirements.docker.txt \
     && python -m pip install --upgrade pip setuptools wheel \
-    && pip install --find-links /wheels \
+    && pip install --no-index --find-links /wheels \
         "torch==${TORCH_VERSION}" \
         "torchvision==${TORCHVISION_VERSION}" \
         "torchaudio==${TORCHAUDIO_VERSION}" \
-        --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --find-links /wheels -r /app/requirements.docker.txt \
+    && pip install --no-index --find-links /wheels -r /app/requirements.docker.txt \
     && rm -rf /wheels /root/.cache /tmp/*
 RUN mkdir -p /app/data /app/uploads \
         /home/matrix/.cache/modelscope /home/matrix/.cache/huggingface /home/matrix/.cache/torch \
@@ -91,7 +99,8 @@ RUN mkdir -p /app/data /app/uploads \
 # 拷应用代码
 COPY --chown=matrix:matrix . /app
 COPY --from=frontend-builder --chown=matrix:matrix /web/dist /app/web/dist
-RUN chmod +x /app/docker/entrypoint.sh 2>/dev/null || true
+RUN sed -i 's/\r$//' /app/docker/entrypoint.sh \
+    && chmod +x /app/docker/entrypoint.sh 2>/dev/null || true
 
 USER matrix
 EXPOSE 8000

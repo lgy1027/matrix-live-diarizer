@@ -4,6 +4,8 @@ import threading
 import logging
 from typing import Dict, Optional, Any
 
+from engine.plugins import ProviderRegistry, ProviderSpec
+
 logger = logging.getLogger("Matrix_Core")
 
 ENGINE_CONFIG = {
@@ -74,6 +76,52 @@ _ENGINE_ALIASES = {
     "wespeaker": "wespeaker",
     "resnet34": "wespeaker",
 }
+
+
+def _create_campplus():
+    from .campplus_engine import CamPlusEngine
+
+    return CamPlusEngine()
+
+
+def _create_eres2net():
+    from .eres2net_engine import ERes2NetEngine
+
+    return ERes2NetEngine()
+
+
+def _create_wespeaker():
+    from .wespeaker_engine import WespeakerEngine
+
+    return WespeakerEngine()
+
+
+SPEAKER_REGISTRY = ProviderRegistry(
+    kind="Speaker",
+    entry_point_group="matrix_diarizer.speaker",
+    config_mirror=ENGINE_CONFIG,
+    valid_keys_mirror=VALID_ENGINE_TYPES,
+)
+
+for _key, _factory, _aliases in (
+    ("campplus", _create_campplus, ("camplus",)),
+    ("eres2net", _create_eres2net, ("eres2netv2",)),
+    ("wespeaker", _create_wespeaker, ("resnet34",)),
+):
+    SPEAKER_REGISTRY.register(
+        ProviderSpec(
+            key=_key,
+            metadata=ENGINE_CONFIG[_key],
+            factory=_factory,
+            aliases=_aliases,
+            source="builtin",
+        )
+    )
+
+
+def register_speaker_provider(spec: ProviderSpec, *, replace: bool = True) -> None:
+    """Register a custom or third-party speaker embedding provider at runtime."""
+    SPEAKER_REGISTRY.register(spec, replace=replace)
 
 
 def engine_type_for(identifier: object) -> str | None:
@@ -201,15 +249,7 @@ class SpeakerEngineManager:
 
         logger.info(f"[EngineManager] 加载引擎: {engine_type}")
 
-        if engine_type == "eres2net":
-            from .eres2net_engine import ERes2NetEngine
-            engine = ERes2NetEngine()
-        elif engine_type == "wespeaker":
-            from .wespeaker_engine import WespeakerEngine
-            engine = WespeakerEngine()
-        else:
-            from .campplus_engine import CamPlusEngine
-            engine = CamPlusEngine()
+        engine = SPEAKER_REGISTRY.create(engine_type)
 
         self._engine_cache[engine_type] = engine
         # LRU 淘汰:超过 max_cache 时,evict 非当前引擎(优先释放老模型占的内存)。
@@ -217,22 +257,27 @@ class SpeakerEngineManager:
         # 新引擎不会被自身淘汰逻辑 pop 掉。
         if len(self._engine_cache) > self._max_cache:
             to_evict = [k for k in self._engine_cache if k != self._current_type]
+            evicted_any = False
             for k in to_evict[:len(self._engine_cache) - self._max_cache]:
                 logger.info(f"[EngineManager] evict 引擎缓存: {k} (超过 _max_cache={self._max_cache})")
                 self._engine_cache.pop(k, None)
+                evicted_any = True
+            if evicted_any:
+                import gc
+                gc.collect()
         logger.info(f"[EngineManager] 引擎已缓存: {engine_type}")
 
         return engine
     
     def switch_engine(self, engine_type: str) -> Dict[str, Any]:
         """切换引擎"""
-        engine_type = engine_type.lower().strip()
+        engine_type = SPEAKER_REGISTRY.normalize(engine_type, default=engine_type.lower().strip())
         previous_type = self._current_type
         previous_dim = ENGINE_CONFIG.get(previous_type, {}).get("embedding_dim", 0)
         previous_model_id = embedding_model_id(previous_type)
         
-        if engine_type not in VALID_ENGINE_TYPES:
-            error_msg = f"Invalid engine type: {engine_type}. Valid types: {VALID_ENGINE_TYPES}"
+        if not SPEAKER_REGISTRY.contains(engine_type):
+            error_msg = f"Invalid engine type: {engine_type}. Valid types: {sorted(SPEAKER_REGISTRY.keys())}"
             logger.error(f"[EngineManager] {error_msg}")
             return {
                 "success": False,
@@ -314,7 +359,7 @@ class SpeakerEngineManager:
         """获取所有引擎信息"""
         return {
             "current": self._current_type,
-            "engines": ENGINE_CONFIG.copy()
+            "engines": {k: dict(v) for k, v in ENGINE_CONFIG.items()}
         }
     
     def get_engine_info(self) -> dict:

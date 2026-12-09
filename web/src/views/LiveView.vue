@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useLiveStore } from '../stores/live'
 import { useDialog } from '../composables/useDialog'
@@ -18,10 +18,13 @@ const router = useRouter()
 const waveCanvas = ref<HTMLCanvasElement | null>(null)
 const models = ref<ModelsInfo | null>(null)
 const plannedTitle = ref('')
+const includeSystemAudio = ref(false)
 
 function fmtTime(sec: number) {
   return fmtClock(sec)
 }
+
+const waveHist = Array<number>(80).fill(0)
 
 function drawWave() {
   const c = waveCanvas.value
@@ -37,30 +40,38 @@ function drawWave() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, w, h)
   if (!live.rec) return
-  const hist = live.waveHist
-  const n = hist.length
+  waveHist.shift()
+  waveHist.push(live.recRMS * 6)
+  const n = waveHist.length
   const barW = w / n
-  ctx.shadowColor = 'rgba(255, 107, 53, 0.6)'
-  ctx.shadowBlur = 4
-  // Canvas 2D 不解析 CSS 变量 var(--amber),用与 shadow 一致的字面色,否则波形在深色背景上几乎不可见
   ctx.fillStyle = '#ff6b35'
   for (let i = 0; i < n; i++) {
-    const v = Math.min(h * 0.95, hist[i] * h * 0.8)
+    const v = Math.min(h * 0.95, waveHist[i] * h * 0.8)
     const x = i * barW
     const y = h / 2 - v / 2
     ctx.fillRect(x, y, Math.max(1, barW - 1), v)
   }
-  ctx.shadowBlur = 0
 }
 
 async function toggleRec() {
+  if (live.finalizing) return
   if (live.rec) {
-    const meetingId = live.sessionId
-    live.stopRec()
+    const meetingId = await live.finishRec()
     if (meetingId) router.push({ name: 'meeting-detail', params: { id: meetingId } })
   } else {
-    await live.startRec()
-    if (plannedTitle.value.trim() && live.rec) live.rename(plannedTitle.value.trim())
+    await live.startRec(plannedTitle.value.trim(), { includeSystemAudio: includeSystemAudio.value })
+  }
+}
+
+async function renameSpeaker(rawSpeaker: string, currentName: string) {
+  if (!rawSpeaker || rawSpeaker === 'SYSTEM') return
+  const next = await dialog.showPrompt({
+    title: t('product.live.renameSpeakerTitle'),
+    initialValue: currentName,
+    placeholder: currentName,
+  })
+  if (next && next.trim()) {
+    live.renameSpeakerGlobal(rawSpeaker, next.trim())
   }
 }
 
@@ -84,16 +95,29 @@ async function clearTranscript() {
 }
 
 let rafId: number | null = null
-function tick() {
-  drawWave()
-  rafId = requestAnimationFrame(tick)
+let lastWaveDraw = 0
+function tick(now = 0) {
+  if (now - lastWaveDraw >= 45) {
+    lastWaveDraw = now
+    drawWave()
+  }
+  if (live.rec) {
+    rafId = requestAnimationFrame(tick)
+  } else {
+    rafId = null
+  }
 }
 
-onMounted(() => {
-  rafId = requestAnimationFrame(tick)
-  // 加载 recent
-  // (简化: 留给 library view 加载)
+watch(() => live.rec, (active) => {
+  if (active && rafId === null) {
+    rafId = requestAnimationFrame(tick)
+  } else if (!active && rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+    drawWave()
+  }
 })
+
 onBeforeUnmount(() => {
   if (rafId !== null) cancelAnimationFrame(rafId)
   live.stopRec()
@@ -125,11 +149,6 @@ onMounted(loadModels)
           </label>
         </div>
         <div class="live-meta">
-          <template v-if="live.rec">
-            <span><span>{{ t('view.live.meta.started') }}</span> <b>{{ fmtTime(live.recTimer) }}</b></span>
-            <span class="sep">·</span>
-          </template>
-          <span class="sep">·</span>
           <span><span>{{ t('view.live.meta.asr') }}</span> <b>{{ models?.asr?.name || 'ASR' }}</b></span>
           <span class="sep">·</span>
           <span><span>{{ t('view.live.meta.speaker') }}</span> <b>{{ models?.speakers?.[models.current]?.name || models?.current || '—' }}</b></span>
@@ -145,6 +164,7 @@ onMounted(loadModels)
             class="rec-btn"
             :class="{ live: live.rec }"
             type="button"
+            :disabled="live.finalizing"
             :title="t('view.live.recBtn')"
             @click="toggleRec"
           >
@@ -152,11 +172,15 @@ onMounted(loadModels)
           </button>
           <div class="status-line">
             <span class="dot" :class="{ live: live.rec }" />
-            <span>{{ live.rec ? (t('view.live.status.recording') || '录制中') : (t('view.live.status.ready') || 'Ready') }}</span>
+            <span>{{ live.finalizing ? t('product.live.finalizing') : (live.rec ? (t('view.live.status.recording') || '录制中') : (t('view.live.status.ready') || 'Ready')) }}</span>
             <span style="margin-left: 14px" v-if="live.rec">{{ fmtTime(live.recTimer) }}</span>
             <span style="margin-left: 14px" v-else-if="live.wsState === 'disconnected'">{{ t('live.disconnected') }}</span>
           </div>
-          <div style="margin-left: auto; display: flex; gap: 6px; align-items: center">
+          <div style="margin-left: auto; display: flex; gap: 10px; align-items: center">
+            <label v-if="!live.rec" class="sys-audio-toggle" :title="t('product.live.systemAudioHint')">
+              <input v-model="includeSystemAudio" type="checkbox">
+              <span>{{ t('product.live.systemAudio') }}</span>
+            </label>
             <button v-if="live.rec || live.segments.length > 0" class="btn ghost" type="button" :title="t('view.live.clearBtn.title')" @click="clearTranscript">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
               <span>{{ t('view.live.clearBtn') || '清空' }}</span>
@@ -171,25 +195,9 @@ onMounted(loadModels)
           </span>
         </div>
         <div class="transcript">
-          <div v-if="live.segments.length === 0" class="empty empty-rich">
+          <div v-if="live.segments.length === 0" class="empty">
             <em>{{ t('view.live.empty.pre') }}</em>
             <span>{{ t('view.live.empty.post') }}</span>
-            <div class="empty-tips">
-              <div class="tip">
-                <span class="tip-icon">🎙</span>
-                <div>
-                  <b>{{ t('view.live.tip1Title') || '实时麦克风' }}</b>
-                  <small>{{ t('view.live.tip1Body') || '点击琥珀色按钮开始录音, 系统自动转写并识别说话人' }}</small>
-                </div>
-              </div>
-              <div class="tip">
-                <span class="tip-icon">✎</span>
-                <div>
-                  <b>{{ t('view.live.tip3Title') || '命名会话' }}</b>
-                  <small>{{ t('view.live.tip3Body') || '点击右上 "命名" 按钮给当前会话起名, 便于历史会话查找' }}</small>
-                </div>
-              </div>
-            </div>
           </div>
           <div v-for="seg in live.segments" :key="seg.id" class="seg" :class="`seg-${seg.status ?? 'normal'}`">
             <template v-if="seg.status === 'transcribing'">
@@ -206,7 +214,14 @@ onMounted(loadModels)
               <span class="time">{{ seg.time }}</span>
             </template>
             <template v-else>
-              <SpeakerLabel :speaker="live.getDisplayName(seg)" :score="seg.score" />
+              <button
+                type="button"
+                class="spk-btn"
+                :title="t('product.live.renameSpeakerHint')"
+                @click="renameSpeaker(seg.speaker, live.getDisplayName(seg))"
+              >
+                <SpeakerLabel :speaker="live.getDisplayName(seg)" :score="seg.score" />
+              </button>
               <span class="text">{{ seg.displayed }}<span v-if="seg.typewriterId" class="cursor">▍</span></span>
               <span class="time">{{ seg.time }}</span>
             </template>
@@ -241,6 +256,11 @@ onMounted(loadModels)
 }
 .live-meta b { color: var(--text); font-weight: 500; }
 .live-meta .sep { color: var(--text-3); }
+.sys-audio-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--ink-2); color: var(--text-2); font: 11px var(--mono); cursor: pointer; user-select: none; }
+.sys-audio-toggle:hover { border-color: var(--amber); color: var(--text); }
+.sys-audio-toggle input { accent-color: var(--amber); }
+.spk-btn { background: none; border: none; padding: 0; text-align: left; cursor: pointer; }
+.spk-btn:hover { opacity: 0.85; }
 .wave-wrap {
   position: relative;
   height: 96px;
@@ -384,62 +404,6 @@ onMounted(loadModels)
   opacity: 0.4;
 }
 
-.live-side { display: flex; flex-direction: column; gap: 24px; }
-.side-block { }
-.side-block .h-mono { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
-.side-block .h-mono .act { color: var(--amber); font-family: var(--mono); font-size: 10px; cursor: pointer; }
-.side-block .h-mono .act:hover { text-decoration: underline; }
-/* Full-width import area below the live transcript. */
-.dropzone {
-  background: var(--ink-2);
-  border: 1.5px dashed var(--border);
-  border-radius: 8px;
-  padding: 40px 24px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  cursor: pointer;
-  margin-top: 32px;
-  transition: border-color 0.15s, background 0.15s;
-}
-.dropzone:hover { border-color: var(--amber); background: var(--amber-soft); }
-.dropzone svg { width: 32px; height: 32px; color: var(--text-3); }
-.dropzone b { font-family: var(--serif); font-size: 16px; color: var(--text); }
-.dropzone small { font-family: var(--mono); font-size: 11px; color: var(--text-3); letter-spacing: 0.08em; }
-.recent { display: flex; flex-direction: column; gap: 0; }
-.recent .empty { padding: 24px 12px; text-align: center; color: var(--text-3); font-family: var(--mono); font-size: 11px; }
-.rec-row {
-  padding: 10px 12px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: background 0.12s;
-}
-.rec-row:hover { background: var(--ink-2); }
-.rec-title {
-  font-family: 'Outfit', sans-serif;
-  font-size: 13px;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-bottom: 3px;
-}
-.rec-meta {
-  font-family: var(--mono);
-  font-size: 10px;
-  color: var(--text-3);
-  letter-spacing: 0.04em;
-}
-.src-tag {
-  padding: 1px 5px;
-  border-radius: 2px;
-  font-size: 9px;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-}
-.src-tag.websocket,.src-tag.live { color: var(--amber); background: var(--amber-soft); }
-.src-tag.upload { color: var(--teal); background: var(--teal-soft); }
-@media(max-width:980px){.live-grid{grid-template-columns:1fr;gap:28px}.live-side{border-top:1px solid var(--border);padding-top:24px}.live-heading{align-items:flex-start;flex-direction:column}.session-name{width:100%}}
+@media(max-width:980px){.live-grid{grid-template-columns:1fr;gap:28px}.live-heading{align-items:flex-start;flex-direction:column}.session-name{width:100%}}
 @media(max-width:700px){.live-wrap{padding:26px 20px 48px}.live-meta{gap:10px}.controls{flex-wrap:wrap}.empty-tips{grid-template-columns:1fr}}
 </style>

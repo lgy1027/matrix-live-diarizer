@@ -93,3 +93,16 @@ graphify-out/
 .gitmessage
 docs/CONTRIBUTING.md
 docs/SELF_PROMO_*.md
+
+# 工具缓存与本地证书/扩展媒体
+.ruff_cache/
+.baoyu-skills/
+node_modules/
+.env.*.local
+*.m4a
+*.ogg
+*.webm
+*.aac
+*.pem
+*.key
+*.crt

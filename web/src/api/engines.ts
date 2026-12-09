@@ -102,3 +102,33 @@ export async function switchEngine(engine_type: string) {
     data: { engine_type },
   })
 }
+
+export interface ExternalAsrSettings {
+  base_url: string
+  model: string
+  language: string
+  allow_public: boolean
+  has_api_key: boolean
+  config_source?: string
+}
+
+export interface ExternalAsrSettingsPayload {
+  base_url: string
+  model: string
+  language: string
+  allow_public: boolean
+  api_key?: string | null
+  clear_api_key?: boolean
+}
+
+export async function getExternalAsrSettings() {
+  return call<ExternalAsrSettings>({ url: '/v1/asr/external/settings' })
+}
+
+export async function saveExternalAsrSettings(data: ExternalAsrSettingsPayload) {
+  return call<ExternalAsrSettings>({
+    url: '/v1/asr/external/settings',
+    method: 'PUT',
+    data,
+  })
+}

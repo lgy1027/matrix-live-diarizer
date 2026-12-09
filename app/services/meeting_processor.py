@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from app.config import config
-from app.services.audio_files import split_audio_into_chunks
+from app.services.audio_files import plan_audio_chunks, plan_time_chunks
 from app.services.speaker_alignment import align_speakers_to_segments
 
 
@@ -299,6 +299,7 @@ class MeetingProcessor:
     job_repo: object
     runtime: object
     people_repo: object | None = None
+    event_bus: object | None = None
 
     async def __call__(self, job: dict) -> None:
         engines = self.runtime.snapshot()
@@ -314,48 +315,43 @@ class MeetingProcessor:
         await self._checkpoint(job_id, "decoding", 5)
         import librosa
 
-        audio, _ = await asyncio.to_thread(
-            librosa.load, audio_path, sr=config.audio.sample_rate, mono=True
-        )
-        if len(audio) == 0:
-            raise PermanentJobError("audio contains no samples")
-        duration = len(audio) / config.audio.sample_rate
+        audio: np.ndarray | None = None
+        if meeting.get("processing_mode") == "meeting":
+            audio, _ = await asyncio.to_thread(
+                librosa.load, audio_path, sr=config.audio.sample_rate, mono=True
+            )
+            if len(audio) == 0:
+                raise PermanentJobError("audio contains no samples")
+            duration = len(audio) / config.audio.sample_rate
+        else:
+            duration = float(meeting.get("duration_sec") or 0)
+            if duration <= 0:
+                duration = float(await asyncio.to_thread(librosa.get_duration, path=audio_path))
+            if duration <= 0:
+                raise PermanentJobError("audio contains no samples")
         self.meeting_repo.update(
             meeting_id, status="processing", duration_sec=duration, error_message=None
         )
 
-        chunks = split_audio_into_chunks(
-            np.asarray(audio, dtype=np.float32),
-            config.audio.sample_rate,
-            config.audio.upload_chunk_duration,
-            config.audio.upload_overlap_duration,
+        chunk_plan = (
+            await asyncio.to_thread(
+                plan_audio_chunks,
+                np.asarray(audio, dtype=np.float32),
+                config.audio.sample_rate,
+                config.audio.upload_chunk_duration,
+                config.audio.upload_overlap_duration,
+            )
+            if audio is not None else plan_time_chunks(
+                duration,
+                config.audio.upload_chunk_duration,
+                config.audio.upload_overlap_duration,
+            )
         )
-        asr_segments: list[dict] = []
-        observed_granularities: set[str] = set()
-        observed_languages: set[str] = set()
-        for index, (chunk, start, end) in enumerate(chunks):
-            progress = 10 + round(60 * (index / max(1, len(chunks))))
-            await self._checkpoint(job_id, "transcribing", progress)
-            async with self.runtime.inference.offline():
-                result = await await_uninterruptible(
-                    engines.asr.run_asr(chunk, use_preprocessing=True)
-                )
-            result = normalize_offline_asr_result(
-                result, audio_duration=len(chunk) / config.audio.sample_rate
+        asr_segments, observed_granularities, observed_languages = (
+            await self._transcribe_chunks(
+                job_id, engines.asr, audio, audio_path, chunk_plan
             )
-            observed_granularities.add(str(result.get("timestamp_granularity", "none")))
-            if result.get("language"):
-                observed_languages.add(str(result["language"]))
-            chunk_segments = segments_from_asr_result(result, start, end)
-            if asr_segments and chunk_segments:
-                previous_chunk_end = chunks[index - 1][2]
-                boundary = (previous_chunk_end + start) / 2.0
-                asr_segments, chunk_segments = reconcile_chunk_boundary(
-                    asr_segments, chunk_segments, boundary
-                )
-            asr_segments.extend(
-                segment for segment in chunk_segments if segment["text"].strip()
-            )
+        )
 
         final_segments = asr_segments
         alignment_method = "none"
@@ -382,6 +378,8 @@ class MeetingProcessor:
                         if str(segment.get("text") or "").strip()
                     ],
                 )
+            self._last_diarization_provider: str | None = None
+            self._last_diarization_turns: list[tuple[float, float, str]] = []
             await self._checkpoint(job_id, "identifying-speakers", 75)
             async with self.runtime.inference.offline():
                 final_segments, diarization_status, diarization_error = (
@@ -401,6 +399,21 @@ class MeetingProcessor:
                 if any(segment.get("words") for segment in asr_segments)
                 else "segment-overlap"
             ) if diarization_status == "completed" else "anonymous"
+            turns = getattr(self, "_last_diarization_turns", None) or []
+            distinct_speakers = {str(t[2]) for t in turns if len(t) >= 3}
+            if (
+                diarization_status == "completed"
+                and audio is not None
+                and not any(segment.get("words") for segment in asr_segments)
+                and len(distinct_speakers) >= 2
+                and len(asr_segments) < len(turns)
+            ):
+                turn_segments = await self._transcribe_speaker_turns(
+                    job_id, engines.asr, audio, turns
+                )
+                if turn_segments:
+                    final_segments = turn_segments
+                    alignment_method = "turn-segmented"
 
         await self._checkpoint(job_id, "saving", 92)
         # 全部 chunk 转写后无任何有效文本:音频过短或纯静音。
@@ -418,9 +431,16 @@ class MeetingProcessor:
                     key={"none": 0, "segment": 1, "word": 2}.get,
                 ),
                 "language": next(iter(observed_languages), None),
+                "chunk_duration_sec": config.audio.upload_chunk_duration,
+                "chunk_overlap_sec": config.audio.upload_overlap_duration,
+                "offline_concurrency": config.audio.asr_offline_concurrency,
             },
             "diarization": {
-                "provider": "pyannote-community-1" if meeting.get("processing_mode") == "meeting" else None,
+                "provider": (
+                    (getattr(self, "_last_diarization_provider", None) or "pyannote-community-1")
+                    if meeting.get("processing_mode") == "meeting"
+                    else None
+                ),
                 "status": diarization_status if meeting.get("processing_mode") == "meeting" else "not_requested",
                 "alignment": alignment_method,
             },
@@ -443,7 +463,12 @@ class MeetingProcessor:
         self.meeting_repo.replace_generated_transcript(
             meeting_id, replacement, processing_manifest=manifest
         )
-        if self.people_repo is not None and engines.speaker is not None:
+        if (
+            meeting.get("processing_mode") == "meeting"
+            and audio is not None
+            and self.people_repo is not None
+            and engines.speaker is not None
+        ):
             try:
                 await self._match_known_people(
                     meeting_id, audio, final_segments, engines.speaker
@@ -456,6 +481,7 @@ class MeetingProcessor:
         # meeting ready 与 job completed 同事务,避免崩溃窗口 ready+job_running
         # 矛盾态(recover 把 running 回 queued 重跑会把 ready 降级回 processing)。
         # 用 getattr 兼容旧 fake repo(无 mark_completed 时回退多步提交)。
+        await self._checkpoint(job_id, "finalizing", 98)
         mark_completed = getattr(self.meeting_repo, "mark_completed", None)
         if mark_completed is not None:
             mark_completed(
@@ -472,6 +498,193 @@ class MeetingProcessor:
                 progress=100,
                 finished_at=datetime.now(timezone.utc).isoformat(),
             )
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                {
+                    "type": "job_update",
+                    "job_id": job_id,
+                    "meeting_id": meeting_id,
+                    "status": "completed",
+                    "stage": "completed",
+                    "progress": 100,
+                }
+            )
+
+    async def _transcribe_chunks(
+        self,
+        job_id: str,
+        asr_engine: object,
+        audio: np.ndarray | None,
+        audio_path: str,
+        chunk_plan: list[tuple[float, float]],
+    ) -> tuple[list[dict], set[str], set[str]]:
+        """Run durable ASR chunks with bounded concurrency and checkpointing."""
+        if not hasattr(self.job_repo, "initialize_chunks"):
+            return await self._transcribe_chunks_legacy(
+                job_id, asr_engine, audio, audio_path, chunk_plan
+            )
+        self.job_repo.initialize_chunks(job_id, chunk_plan)
+        persisted = self.job_repo.list_chunks(job_id)
+        total = len(persisted)
+        observed_granularities: set[str] = set()
+        observed_languages: set[str] = set()
+        results: dict[int, dict] = {}
+        for item in persisted:
+            if item.get("status") == "completed" and item.get("result_json"):
+                import json
+
+                results[int(item["chunk_index"])] = json.loads(item["result_json"])
+
+        concurrency = max(1, int(config.audio.asr_offline_concurrency))
+        while len(results) < total:
+            await self._checkpoint(
+                job_id, "transcribing", 10 + round(60 * len(results) / max(1, total))
+            )
+            claimed = self.job_repo.claim_chunks(job_id, concurrency)
+            if not claimed:
+                current_chunks = self.job_repo.list_chunks(job_id)
+                failed = [
+                    item for item in current_chunks
+                    if item.get("status") == "failed"
+                ]
+                if failed:
+                    raise PermanentJobError(
+                        f"音频分片处理失败: chunk {failed[0]['chunk_index']}"
+                    )
+                if not any(item.get("status") == "queued" for item in current_chunks):
+                    raise RuntimeError(
+                        f"任务 {job_id} 无可认领分片且未完成 (completed={len(results)}/{total})"
+                    )
+                await asyncio.sleep(0.05)
+                continue
+
+            async def process(item: dict) -> tuple[int, dict]:
+                index = int(item["chunk_index"])
+                start = float(item["start_sec"])
+                end = float(item["end_sec"])
+                if audio is not None:
+                    start_sample = max(0, int(start * config.audio.sample_rate))
+                    end_sample = min(len(audio), int(end * config.audio.sample_rate))
+                    chunk = audio[start_sample:end_sample]
+                else:
+                    import librosa
+
+                    chunk, _ = await asyncio.to_thread(
+                        librosa.load,
+                        audio_path,
+                        sr=config.audio.sample_rate,
+                        mono=True,
+                        offset=start,
+                        duration=end - start,
+                    )
+                try:
+                    async with self.runtime.inference.offline():
+                        raw = await await_uninterruptible(
+                            asr_engine.run_asr(chunk, use_preprocessing=True)
+                        )
+                    result = normalize_offline_asr_result(
+                        raw, audio_duration=len(chunk) / config.audio.sample_rate
+                    )
+                    if not self.job_repo.complete_chunk(job_id, index, result):
+                        raise PermanentJobError(f"无法保存音频分片 {index} 的结果")
+                    return index, result
+                except JobCancelled:
+                    raise
+                except Exception as exc:
+                    attempt = int(item.get("attempt_count") or 0)
+                    retryable = attempt < 3 and not isinstance(exc, PermanentJobError)
+                    self.job_repo.fail_chunk(job_id, index, str(exc), retryable=retryable)
+                    if not retryable:
+                        raise
+                    raise RuntimeError(f"chunk {index} transient failure: {exc}") from exc
+
+            batch = await asyncio.gather(
+                *(asyncio.create_task(process(item)) for item in claimed),
+                return_exceptions=True,
+            )
+            for result in batch:
+                if isinstance(result, JobCancelled):
+                    raise result
+                if isinstance(result, Exception):
+                    # Retryable failures are returned to the queue. Continue the
+                    # job so other chunks can make progress before the retry.
+                    continue
+                index, normalized = result
+                results[index] = normalized
+
+        ordered_segments: list[dict] = []
+        previous_end = 0.0
+        for item in persisted:
+            index = int(item["chunk_index"])
+            result = results[index]
+            start = float(item["start_sec"])
+            end = float(item["end_sec"])
+            observed_granularities.add(str(result.get("timestamp_granularity", "none")))
+            if result.get("language"):
+                observed_languages.add(str(result["language"]))
+            current = segments_from_asr_result(result, start, end)
+            if ordered_segments and current:
+                boundary = (previous_end + start) / 2.0
+                ordered_segments, current = reconcile_chunk_boundary(
+                    ordered_segments, current, boundary
+                )
+            ordered_segments.extend(
+                segment for segment in current if segment["text"].strip()
+            )
+            previous_end = end
+        return ordered_segments, observed_granularities, observed_languages
+
+    async def _transcribe_chunks_legacy(
+        self,
+        job_id: str,
+        asr_engine: object,
+        audio: np.ndarray | None,
+        audio_path: str,
+        chunk_plan: list[tuple[float, float]],
+    ) -> tuple[list[dict], set[str], set[str]]:
+        """Compatibility path for small fake repositories used by integrations/tests."""
+        segments: list[dict] = []
+        granularities: set[str] = set()
+        languages: set[str] = set()
+        previous_end = 0.0
+        for index, (start, end) in enumerate(chunk_plan):
+            await self._checkpoint(
+                job_id, "transcribing", 10 + round(60 * index / max(1, len(chunk_plan)))
+            )
+            if audio is not None:
+                chunk = audio[
+                    int(start * config.audio.sample_rate):
+                    int(end * config.audio.sample_rate)
+                ]
+            else:
+                import librosa
+
+                chunk, _ = await asyncio.to_thread(
+                    librosa.load,
+                    audio_path,
+                    sr=config.audio.sample_rate,
+                    mono=True,
+                    offset=start,
+                    duration=end - start,
+                )
+            async with self.runtime.inference.offline():
+                raw = await await_uninterruptible(
+                    asr_engine.run_asr(chunk, use_preprocessing=True)
+                )
+            result = normalize_offline_asr_result(
+                raw, audio_duration=len(chunk) / config.audio.sample_rate
+            )
+            granularities.add(str(result.get("timestamp_granularity", "none")))
+            if result.get("language"):
+                languages.add(str(result["language"]))
+            current = segments_from_asr_result(result, start, end)
+            if segments and current:
+                segments, current = reconcile_chunk_boundary(
+                    segments, current, (previous_end + start) / 2.0
+                )
+            segments.extend(segment for segment in current if segment["text"].strip())
+            previous_end = end
+        return segments, granularities, languages
 
     def _offline_diarize(
         self,
@@ -479,42 +692,177 @@ class MeetingProcessor:
         segments: list[dict],
         audio: np.ndarray | None = None,
     ) -> tuple[list[dict], str, str | None]:
-        """离线说话人分离。
+        """离线说话人分离（pyannote 优先，无 token 时自动回退本地聚类分离）。"""
+        engine_pref = os.environ.get("DIARIZATION_ENGINE", "auto").lower().strip()
+        if engine_pref == "off":
+            return segments, "unavailable", "DIARIZATION_ENGINE=off"
 
-        audio 为调用方已加载的波形时直接复用,避免 pyannote 内部二次
-        librosa.load(长会议峰值内存从 ~1.2GB 降到 ~576MB)。audio 为 None
-        时回退到从 audio_path 解码。
-        """
-        try:
-            from app.services.pyannote_diarization import get_pyannote_diarizer
+        pyannote_err: str | None = None
+        if engine_pref in {"auto", "pyannote"}:
+            try:
+                from app.services.pyannote_diarization import get_pyannote_diarizer
 
-            diarizer = get_pyannote_diarizer()
-            if diarizer.enabled:
-                if audio is not None:
-                    turns = diarizer.diarize(
-                        audio_path,
-                        waveform=audio,
-                        sample_rate=config.audio.sample_rate,
-                    )
+                diarizer = get_pyannote_diarizer()
+                if diarizer.enabled:
+                    if audio is not None:
+                        turns = diarizer.diarize(
+                            audio_path,
+                            waveform=audio,
+                            sample_rate=config.audio.sample_rate,
+                        )
+                    else:
+                        turns = diarizer.diarize(audio_path)
+                    if turns:
+                        self._last_diarization_provider = "pyannote-community-1"
+                        self._last_diarization_turns = list(turns)
+                        return align_speakers_to_segments(turns, segments), "completed", None
+                    pyannote_err = diarizer.last_error or "未检测到可用的说话人片段"
                 else:
-                    turns = diarizer.diarize(audio_path)
-                if turns:
-                    return align_speakers_to_segments(turns, segments), "completed", None
-                return segments, "unavailable", (
-                    diarizer.last_error or "未检测到可用的说话人片段"
-                )
-            return segments, "unavailable", (
-                getattr(diarizer, "last_error", None) or "说话人分离模型未配置"
+                    pyannote_err = getattr(diarizer, "last_error", None) or "说话人分离模型未配置"
+            except Exception as exc:
+                logger.warning("pyannote 说话人分离不可用: %s", exc)
+                pyannote_err = str(exc)[:500]
+
+        if engine_pref in {"auto", "local", "local_clustering", "ahc"} and audio is not None:
+            snapshot = (
+                self.runtime.snapshot()
+                if self.runtime is not None and hasattr(self.runtime, "snapshot")
+                else None
             )
-        except Exception as exc:
-            logger.warning("说话人分离不可用: %s", exc)
-            return segments, "unavailable", str(exc)[:500]
+            speaker_engine = snapshot.speaker if snapshot is not None else None
+            asr_engine = snapshot.asr if snapshot is not None else None
+            if speaker_engine is not None and hasattr(speaker_engine, "extract_feat"):
+                try:
+                    from app.services.local_diarization import LocalClusteringDiarizer
+
+                    local_diarizer = LocalClusteringDiarizer(
+                        extract_fn=speaker_engine.extract_feat,
+                        extract_batch_fn=getattr(speaker_engine, "extract_feat_batch", None),
+                        vad_model=getattr(asr_engine, "vad_model", None),
+                    )
+                    turns = local_diarizer.diarize_waveform(
+                        audio, sample_rate=config.audio.sample_rate
+                    )
+                    if turns:
+                        self._last_diarization_provider = "local-clustering"
+                        self._last_diarization_turns = list(turns)
+                        return align_speakers_to_segments(turns, segments), "completed", None
+                except Exception as exc:
+                    logger.warning("本地聚类说话人分离失败: %s", exc)
+
+        return segments, "unavailable", pyannote_err or "说话人分离模型未配置"
+
+    @staticmethod
+    def _merge_diarization_turns(
+        turns: list[tuple[float, float, str]],
+        *,
+        max_gap_sec: float = 1.0,
+        max_chunk_sec: float = 30.0,
+    ) -> list[tuple[float, float, str]]:
+        ordered = sorted(
+            ((float(s), float(e), str(lbl)) for s, e, lbl in turns if float(e) > float(s)),
+            key=lambda item: (item[0], item[1]),
+        )
+        merged: list[tuple[float, float, str]] = []
+        for start, end, label in ordered:
+            if (
+                merged
+                and merged[-1][2] == label
+                and (start - merged[-1][1]) <= max_gap_sec
+                and (end - merged[-1][0]) <= max_chunk_sec
+            ):
+                p_start, p_end, _ = merged[-1]
+                merged[-1] = (p_start, max(p_end, end), label)
+            else:
+                merged.append((start, end, label))
+        return merged
+
+    async def _transcribe_speaker_turns(
+        self,
+        job_id: str,
+        asr_engine: object,
+        audio: np.ndarray,
+        turns: list[tuple[float, float, str]],
+    ) -> list[dict]:
+        """Re-transcribe per diarization turn when ASR lacks word timestamps."""
+        merged = self._merge_diarization_turns(turns)
+        if not merged:
+            return []
+        sample_rate = config.audio.sample_rate
+        total_sec = len(audio) / float(sample_rate)
+        segments: list[dict] = []
+        for idx, (t_start, t_end, spk) in enumerate(merged):
+            if self.job_repo is not None:
+                job_row = self.job_repo.get(job_id)
+                if job_row is not None and job_row.get("status") == "cancelled":
+                    raise JobCancelled()
+            prev_end = merged[idx - 1][1] if idx > 0 else 0.0
+            next_start = merged[idx + 1][0] if idx + 1 < len(merged) else total_sec
+            pad_left = max(0.0, min(t_start - 0.10, (prev_end + t_start) / 2.0))
+            pad_right = min(total_sec, max(t_end + 0.10, t_end))
+            if idx + 1 < len(merged):
+                pad_right = min(pad_right, (t_end + next_start) / 2.0)
+            s_idx = max(0, int(pad_left * sample_rate))
+            e_idx = min(len(audio), int(pad_right * sample_rate))
+            if e_idx - s_idx < int(0.25 * sample_rate):
+                continue
+            chunk = audio[s_idx:e_idx]
+            async with self.runtime.inference.offline():
+                raw = await await_uninterruptible(
+                    asr_engine.run_asr(chunk, use_preprocessing=True)
+                )
+            result = normalize_offline_asr_result(
+                raw, audio_duration=len(chunk) / float(sample_rate)
+            )
+            text = str(result.get("text") or "").strip()
+            if not text:
+                continue
+            segments.append(
+                {
+                    "start": round(t_start, 3),
+                    "end": round(t_end, 3),
+                    "text": text,
+                    "speaker": spk,
+                    "confidence": result.get("confidence"),
+                }
+            )
+        return segments
 
     async def _checkpoint(self, job_id: str, stage: str, progress: int) -> None:
         job = self.job_repo.get(job_id)
         if job is None or job.get("cancel_requested"):
             raise JobCancelled()
         self.job_repo.update(job_id, stage=stage, progress=progress)
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                {
+                    "type": "job_update",
+                    "job_id": job_id,
+                    "meeting_id": job.get("meeting_id"),
+                    "status": "running",
+                    "stage": stage,
+                    "progress": progress,
+                }
+            )
+
+    @staticmethod
+    def _trim_piece_silence(piece: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Trim leading/trailing low-energy silence before embedding extraction."""
+        if piece.size == 0 or sample_rate <= 0:
+            return piece
+        frame_len = max(1, int(sample_rate * 0.02))
+        n_frames = piece.size // frame_len
+        if n_frames <= 2:
+            return piece
+        frames = piece[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+        active = np.flatnonzero(frame_rms >= 0.006)
+        if active.size == 0:
+            return piece
+        pad_frames = 5  # 100ms context on each side
+        lo = max(0, int(active[0]) - pad_frames) * frame_len
+        hi = min(piece.size, (int(active[-1]) + 1 + pad_frames) * frame_len)
+        return piece[lo:hi] if hi > lo else piece
 
     async def _match_known_people(
         self,
@@ -543,29 +891,63 @@ class MeetingProcessor:
             pieces = sorted(pieces, key=lambda item: item[1], reverse=True)[:8]
             if sum(duration for _, duration in pieces) < 2.0:
                 continue
-            vectors: list[np.ndarray] = []
-            weights: list[float] = []
-            successful_durations: list[float] = []
-            for speaker_audio, duration in pieces:
-                async with self.runtime.inference.offline():
-                    result = await await_uninterruptible(
-                        asyncio.to_thread(
-                            speaker_engine.extract_feat,
-                            np.asarray(speaker_audio, dtype=np.float32),
-                        )
+            def _extract_speaker_pieces() -> tuple[list[np.ndarray], list[float], list[float]]:
+                trimmed_list: list[np.ndarray] = []
+                trimmed_durs: list[float] = []
+                raw_durs: list[float] = []
+                for speaker_audio, duration in pieces:
+                    trimmed = self._trim_piece_silence(
+                        np.asarray(speaker_audio, dtype=np.float32), sample_rate
                     )
-                embedding = result[0] if isinstance(result, tuple) else result
-                if embedding is None:
-                    continue
-                vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
-                norm = float(np.linalg.norm(vector))
-                if not np.isfinite(vector).all() or norm <= 1e-6:
-                    continue
-                vectors.append(vector / norm)
-                weights.append(min(duration, 10.0))
-                successful_durations.append(duration)
+                    if len(trimmed) < int(0.8 * sample_rate):
+                        continue
+                    trimmed_list.append(trimmed)
+                    trimmed_durs.append(min(len(trimmed) / float(sample_rate), 10.0))
+                    raw_durs.append(duration)
+                if not trimmed_list:
+                    return [], [], []
+                batch_fn = getattr(speaker_engine, "extract_feat_batch", None)
+                raw_results = (
+                    batch_fn(trimmed_list)
+                    if callable(batch_fn)
+                    else [speaker_engine.extract_feat(t) for t in trimmed_list]
+                )
+                vecs: list[np.ndarray] = []
+                wts: list[float] = []
+                durs: list[float] = []
+                for result, weight, dur in zip(raw_results, trimmed_durs, raw_durs):
+                    embedding = result[0] if isinstance(result, tuple) else result
+                    if embedding is None:
+                        continue
+                    vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
+                    norm = float(np.linalg.norm(vec))
+                    if not np.isfinite(vec).all() or norm <= 1e-6:
+                        continue
+                    vecs.append(vec / norm)
+                    wts.append(weight)
+                    durs.append(dur)
+                return vecs, wts, durs
+
+            async with self.runtime.inference.offline():
+                vectors, weights, successful_durations = await await_uninterruptible(
+                    asyncio.to_thread(_extract_speaker_pieces)
+                )
             if not vectors:
                 continue
+            if len(vectors) >= 3:
+                stacked = np.stack(vectors)
+                w_arr = np.array(weights, dtype=np.float32)
+                rough = np.average(stacked, axis=0, weights=w_arr)
+                r_norm = float(np.linalg.norm(rough))
+                if r_norm > 1e-6:
+                    rough_unit = rough / r_norm
+                    inliers = [
+                        i for i, v in enumerate(vectors)
+                        if float(np.dot(v, rough_unit)) >= 0.45
+                    ]
+                    if len(inliers) >= 2:
+                        vectors = [vectors[i] for i in inliers]
+                        weights = [weights[i] for i in inliers]
             vector = np.average(np.stack(vectors), axis=0, weights=weights)
             vector = vector / (np.linalg.norm(vector) + 1e-6)
             model_id = embedding_model_id(speaker_engine, int(vector.size))

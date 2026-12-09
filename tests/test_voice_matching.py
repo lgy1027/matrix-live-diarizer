@@ -181,3 +181,143 @@ def test_short_effective_enrollment_is_not_enough_for_auto_match():
     )
 
     assert decision.status == "suggested"
+
+
+def test_snorm_rescues_borderline_cross_device_candidate():
+    model_id = "speaker:test:v1:dim=4:norm=l2"
+    samples = [
+        sample("alice", [1.0, 0.0, 0.0, 0.0], model_id=model_id),
+        sample("bob", [0.0, 1.0, 0.0, 0.0], model_id=model_id),
+        sample("carol", [0.0, 0.0, 1.0, 0.0], model_id=model_id),
+    ]
+    borderline = np.array([0.76, 0.0, 0.0, 0.65], dtype=np.float32)
+    borderline = borderline / np.linalg.norm(borderline)
+    rescued = classify_person_match(
+        borderline,
+        samples,
+        model_id="speaker:test:v1:dim=4:norm=l2",
+        speech_duration=6.0,
+        suggestion_threshold=0.78,
+        suggestion_margin=0.03,
+        auto_threshold=0.90,
+        auto_margin=0.08,
+    )
+    assert rescued.person_id == "alice"
+    assert rescued.status == "suggested"
+
+    too_low = np.array([0.50, 0.0, 0.0, 0.86], dtype=np.float32)
+    too_low = too_low / np.linalg.norm(too_low)
+    rejected = classify_person_match(
+        too_low,
+        samples,
+        model_id="speaker:test:v1:dim=4:norm=l2",
+        speech_duration=6.0,
+        suggestion_threshold=0.78,
+        suggestion_margin=0.03,
+        auto_threshold=0.90,
+        auto_margin=0.08,
+    )
+    assert rejected.person_id is None
+    assert rejected.status == "anonymous"
+
+
+def test_multi_engine_embedding_cache_and_reembed_backfill(tmp_path):
+    import wave
+    from app.repositories.database import Database
+    from app.repositories.people import PeopleRepository
+    from app.services.voice_sample_reembed import reembed_missing_samples
+
+    db = Database(tmp_path / "test.db")
+    repo = PeopleRepository(db)
+    person_id = repo.create("Alice")
+
+    wav_path = tmp_path / "alice.wav"
+    sr = 16000
+    pcm = (np.sin(2 * np.pi * 220 * np.arange(sr * 4) / sr) * 0.25 * 32767).astype("<i2")
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    v1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    repo.add_sample(
+        person_id,
+        audio_path=str(wav_path),
+        duration_sec=4.0,
+        embedding=v1.tobytes(),
+        embedding_dim=3,
+        model_name="speaker:engine_a:v1:dim=3:norm=l2",
+        quality_score=0.9,
+        effective_speech_sec=3.8,
+    )
+
+    class FakeEngineB:
+        model_id = "speaker:engine_b:v1:dim=4:norm=l2"
+        embedding_dim = 4
+
+        def extract_feat(self, audio):
+            return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), 4.0
+
+    updated = reembed_missing_samples(repo, FakeEngineB())
+    assert updated == 1
+    assert len(repo.matching_samples("speaker:engine_a:v1:dim=3:norm=l2", 3)) == 1
+    b_matches = repo.matching_samples("speaker:engine_b:v1:dim=4:norm=l2", 4)
+    assert len(b_matches) == 1
+    assert np.frombuffer(b_matches[0]["embedding"], dtype=np.float32).shape == (4,)
+    assert repo.count_strong_samples(person_id, "speaker:engine_b:v1:dim=4:norm=l2") == 1
+
+
+def test_auto_enroll_confirmed_speaker_adds_clean_meeting_sample(tmp_path, monkeypatch):
+    import wave
+    from app.config import config
+    from app.repositories.database import Database
+    from app.repositories.meetings import MeetingRepository
+    from app.repositories.people import PeopleRepository
+    from app.services.speaker_auto_enroll import auto_enroll_confirmed_speaker
+
+    monkeypatch.setattr(config.storage, "media_dir", str(tmp_path / "media"))
+    db = Database(tmp_path / "test.db")
+    people_repo = PeopleRepository(db)
+    meeting_repo = MeetingRepository(db)
+
+    person_id = people_repo.create("Bob")
+    sr = 16000
+    t = np.arange(sr * 5) / sr
+    sig = (
+        0.25 * np.sin(2 * np.pi * 240 * t)
+        + 0.15 * np.sin(2 * np.pi * 480 * t)
+    )
+    pcm = (sig * 32767).astype("<i2")
+    wav_path = tmp_path / "meeting.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    meeting_id = meeting_repo.create(source="live", title="M1", audio_path=str(wav_path))
+    meeting_repo.replace_generated_transcript(
+        meeting_id,
+        [{"segment_index": 0, "text": "hello", "start_time": 0.0, "end_time": 4.5, "speaker_label": "SPEAKER_00"}],
+    )
+    detail = meeting_repo.detail(meeting_id)
+    spk_id = detail["speakers"][0]["id"]
+
+    class FakeEngine:
+        model_id = "speaker:test:v1:dim=3:norm=l2"
+        embedding_dim = 3
+
+        def extract_feat(self, audio):
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32), len(audio) / float(sr)
+
+    sample_id = auto_enroll_confirmed_speaker(
+        meeting_repo,
+        people_repo,
+        FakeEngine(),
+        meeting_id=meeting_id,
+        speaker_id=spk_id,
+        person_id=person_id,
+    )
+    assert sample_id is not None
+    assert people_repo.get(person_id)["sample_count"] == 1

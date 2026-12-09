@@ -35,7 +35,9 @@ def test_dockerfile_installs_requirements_after_copy():
     content = DOCKERFILE.read_text(encoding="utf-8")
     copy_pos = content.find("COPY requirements.txt /app/requirements.txt")
     filter_pos = content.find("/app/requirements.docker.txt")
-    install_pos = content.find("pip install --find-links /wheels -r /app/requirements.docker.txt")
+    install_pos = content.find("pip install --no-index --find-links /wheels -r /app/requirements.docker.txt")
+    if install_pos == -1:
+        install_pos = content.find("pip install --find-links /wheels -r /app/requirements.docker.txt")
     assert copy_pos != -1, "runtime stage 应先 COPY requirements.txt"
     assert filter_pos != -1, "runtime stage 应生成 requirements.docker.txt"
     assert install_pos != -1, "runtime stage 应安装 Docker 专用 requirements"
