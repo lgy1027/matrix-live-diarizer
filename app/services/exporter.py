@@ -36,7 +36,58 @@ def _segment_text(seg, speaker_aliases, prefix_format: str) -> str:
     return label + text if prefix_format == "bracket" else f"{label}{text}".strip()
 
 
-def export_srt(segments: Iterable[dict], speaker_aliases: dict) -> str:
+_SENTENCE_BREAK_CHARS = set("。！？!?;；")
+
+
+def _group_words_to_cues(
+    words: list[dict],
+    *,
+    max_chars: int = 28,
+    max_duration_sec: float = 6.0,
+    max_gap_sec: float = 0.8,
+) -> list[dict]:
+    """Group word-level timestamps into readable sentence/clause cues."""
+    cues: list[dict] = []
+    buf_text = ""
+    cue_start: float | None = None
+    cue_end = 0.0
+
+    def _flush() -> None:
+        nonlocal buf_text, cue_start, cue_end
+        if cue_start is not None and buf_text.strip():
+            cues.append({"text": buf_text.strip(), "start": cue_start, "end": cue_end})
+        buf_text = ""
+        cue_start = None
+        cue_end = 0.0
+
+    for w in words:
+        wt = str(w.get("text") or "")
+        if not wt.strip():
+            continue
+        ws = float(w.get("start", 0.0))
+        we = float(w.get("end", ws))
+        if cue_start is not None and (
+            ws - cue_end >= max_gap_sec
+            or len(buf_text) + len(wt) > max_chars
+            or (we - cue_start) > max_duration_sec
+        ):
+            _flush()
+        if cue_start is None:
+            cue_start = ws
+        buf_text += wt
+        cue_end = max(cue_end, we)
+        if wt.strip()[-1] in _SENTENCE_BREAK_CHARS:
+            _flush()
+    _flush()
+    return cues
+
+
+def export_srt(
+    segments: Iterable[dict],
+    speaker_aliases: dict,
+    *,
+    group_sentences: bool = False,
+) -> str:
     """SRT 字幕格式
 
     如果 segment 有 words (字级时间戳),每个字单独一行,精度 0.01s。
@@ -50,15 +101,16 @@ def export_srt(segments: Iterable[dict], speaker_aliases: dict) -> str:
             continue
         words = seg.get("words")
         if words:
-            # 字级:每个字一个 SRT 块,start/end 来自 words
-            for w in words:
-                if not w.get("text") or not w.get("text").strip():
+            cues = _group_words_to_cues(words) if group_sentences else words
+            spk_prefix = _speaker_label(seg.get("speaker_id"), speaker_aliases) if group_sentences else ""
+            for w in cues:
+                if not w.get("text") or not str(w.get("text")).strip():
                     continue
                 start = _format_srt_time(w["start"] + seg.get("start_time", 0.0))
                 end = _format_srt_time(w["end"] + seg.get("start_time", 0.0))
                 out_lines.append(str(idx))
                 out_lines.append(f"{start} --> {end}")
-                out_lines.append(w["text"])
+                out_lines.append(f"{spk_prefix}{w['text']}")
                 out_lines.append("")
                 idx += 1
         else:
@@ -72,7 +124,12 @@ def export_srt(segments: Iterable[dict], speaker_aliases: dict) -> str:
     return "\n".join(out_lines)
 
 
-def export_vtt(segments: Iterable[dict], speaker_aliases: dict) -> str:
+def export_vtt(
+    segments: Iterable[dict],
+    speaker_aliases: dict,
+    *,
+    group_sentences: bool = False,
+) -> str:
     """WebVTT 字幕格式
 
     如果 segment 有 words (字级时间戳),每个字单独一个 cue,精度 0.01s。
@@ -86,8 +143,9 @@ def export_vtt(segments: Iterable[dict], speaker_aliases: dict) -> str:
             continue
         words = seg.get("words")
         if words:
-            for w in words:
-                wt = (w.get("text") or "").strip()
+            cues = _group_words_to_cues(words) if group_sentences else words
+            for w in cues:
+                wt = str(w.get("text") or "").strip()
                 if not wt:
                     continue
                 start = _format_vtt_time(w["start"] + seg.get("start_time", 0.0))

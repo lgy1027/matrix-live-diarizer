@@ -13,6 +13,12 @@ import json
 import os
 from typing import Any
 
+from engine.plugins import ProviderRegistry, ProviderSpec
+from engine.asr.external_http_engine import (
+    OpenAICompatibleASREngine,
+    check_external_asr_availability,
+)
+
 logger = logging.getLogger("ASR_Engine")
 
 
@@ -116,10 +122,95 @@ ASR_ENGINE_CONFIG: dict[str, dict[str, Any]] = {
             "notes_en": "The model supports streaming, but this app currently calls it on VAD segments, not token-level streaming.",
         },
     },
+    "external_openai": {
+        "name": "External HTTP ASR (OpenAI-Compatible)",
+        "model": os.environ.get("EXTERNAL_ASR_MODEL", "whisper-1"),
+        "description": "通过 OpenAI 兼容 HTTP 接口接入外部 ASR 服务（Whisper API / vLLM / faster-whisper-server 等）",
+        "description_en": "External OpenAI-compatible HTTP ASR service (Whisper API / vLLM / faster-whisper-server)",
+        "languages": "取决于外部服务",
+        "languages_en": "Depends on external service",
+        "supports_streaming": False,
+        "supports_words": True,
+        "external": True,
+        "capabilities": {
+            "transcription": True,
+            "upload": True,
+            "realtime_segmented": True,
+            "true_streaming": False,
+            "word_timestamps": True,
+            "speaker_diarization": False,
+            "result_contract": "asr-result-v1",
+            "timestamp_granularity": "word_optional",
+            "native_metadata": True,
+            "recommended_for": ["external_service", "gpu_offload"],
+            "notes": "需配置 EXTERNAL_ASR_BASE_URL；默认仅允许本机/内网地址，公网需显式设置 EXTERNAL_ASR_ALLOW_PUBLIC=true。",
+            "notes_en": "Requires EXTERNAL_ASR_BASE_URL; loopback/private hosts only by default unless EXTERNAL_ASR_ALLOW_PUBLIC=true.",
+        },
+    },
 }
 
 
 VALID_ASR_ENGINE_TYPES = set(ASR_ENGINE_CONFIG)
+
+
+def _create_qwen3():
+    from engine.asr_engine import ASREngine
+
+    return ASREngine()
+
+
+def _create_funasr(kind: str):
+    from .funasr_engine import FunASREngine
+
+    return FunASREngine(kind=kind)
+
+
+ASR_REGISTRY = ProviderRegistry(
+    kind="ASR",
+    entry_point_group="matrix_diarizer.asr",
+    config_mirror=ASR_ENGINE_CONFIG,
+    valid_keys_mirror=VALID_ASR_ENGINE_TYPES,
+)
+
+_BUILTIN_ASR_ALIASES: dict[str, tuple[str, ...]] = {
+    "qwen3": ("qwen", "qwen3_asr"),
+    "sensevoice": ("funasr_sensevoice", "sensevoice_small"),
+    "paraformer": ("funasr_paraformer", "paraformer_zh", "paraformer_large"),
+    "paraformer_streaming": ("funasr_streaming", "streaming"),
+    "external_openai": ("openai", "openai_asr", "external_http"),
+}
+
+
+def _register_builtin_asr_providers() -> None:
+    factories = {
+        "qwen3": _create_qwen3,
+        "sensevoice": lambda: _create_funasr("sensevoice"),
+        "paraformer": lambda: _create_funasr("paraformer"),
+        "paraformer_streaming": lambda: _create_funasr("paraformer_streaming"),
+        "external_openai": OpenAICompatibleASREngine,
+    }
+    checks = {
+        "external_openai": check_external_asr_availability,
+    }
+    for key, meta in list(ASR_ENGINE_CONFIG.items()):
+        ASR_REGISTRY.register(
+            ProviderSpec(
+                key=key,
+                metadata=meta,
+                factory=factories[key],
+                aliases=_BUILTIN_ASR_ALIASES.get(key, ()),
+                availability_check=checks.get(key),
+                source="builtin",
+            )
+        )
+
+
+_register_builtin_asr_providers()
+
+
+def register_asr_provider(spec: ProviderSpec, *, replace: bool = True) -> None:
+    """Register a custom or third-party ASR provider at runtime."""
+    ASR_REGISTRY.register(spec, replace=replace)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -176,6 +267,9 @@ def _engine_info_with_overrides(engine_type: str) -> dict[str, Any]:
 def _dependency_status(engine_type: str) -> dict[str, Any]:
     """检查 ASR 引擎运行时依赖是否可用."""
     engine_type = _normalize_engine_type(engine_type)
+    spec = ASR_REGISTRY.get(engine_type)
+    if spec is not None and spec.availability_check is not None:
+        return spec.availability_check()
     info = _engine_info_with_overrides(engine_type)
     dep = info.get("optional_dependency")
     if not dep:
@@ -210,21 +304,7 @@ def _dependency_status(engine_type: str) -> dict[str, Any]:
 
 
 def _normalize_engine_type(engine_type: str | None) -> str:
-    if not engine_type:
-        return "qwen3"
-    normalized = engine_type.lower().strip().replace("-", "_")
-    aliases = {
-        "qwen": "qwen3",
-        "qwen3_asr": "qwen3",
-        "funasr_sensevoice": "sensevoice",
-        "sensevoice_small": "sensevoice",
-        "funasr_paraformer": "paraformer",
-        "paraformer_zh": "paraformer",
-        "paraformer_large": "paraformer",
-        "funasr_streaming": "paraformer_streaming",
-        "streaming": "paraformer_streaming",
-    }
-    return aliases.get(normalized, normalized)
+    return ASR_REGISTRY.normalize(engine_type, default="qwen3")
 
 
 def get_asr_engine(engine_type: str | None = None):
@@ -234,25 +314,13 @@ def get_asr_engine(engine_type: str | None = None):
         engine_type = config.audio.asr_engine
 
     engine_type = _normalize_engine_type(engine_type)
-    if engine_type not in VALID_ASR_ENGINE_TYPES:
+    if not ASR_REGISTRY.contains(engine_type):
         raise ValueError(
-            f"Invalid ASR_ENGINE={engine_type!r}. Valid: {sorted(VALID_ASR_ENGINE_TYPES)}"
+            f"Invalid ASR_ENGINE={engine_type!r}. Valid: {sorted(ASR_REGISTRY.keys())}"
         )
 
     logger.info(f"[ASR] 选择引擎: {engine_type}")
-    if engine_type == "qwen3":
-        from engine.asr_engine import ASREngine
-        return ASREngine()
-    if engine_type == "sensevoice":
-        from .funasr_engine import FunASREngine
-        return FunASREngine(kind="sensevoice")
-    if engine_type == "paraformer":
-        from .funasr_engine import FunASREngine
-        return FunASREngine(kind="paraformer")
-    if engine_type == "paraformer_streaming":
-        from .funasr_engine import FunASREngine
-        return FunASREngine(kind="paraformer_streaming")
-    raise AssertionError(f"Unhandled ASR engine: {engine_type}")
+    return ASR_REGISTRY.create(engine_type)
 
 
 def get_asr_engine_info(engine_type: str | None = None) -> dict[str, Any]:
@@ -276,7 +344,7 @@ def get_asr_engine_info(engine_type: str | None = None) -> dict[str, Any]:
 
 def get_all_asr_engines() -> dict[str, Any]:
     engines = {}
-    for key in ASR_ENGINE_CONFIG:
+    for key in ASR_REGISTRY.keys():
         info = _engine_info_with_overrides(key)
         info["type"] = key
         info.update(_dependency_status(key))
@@ -355,7 +423,19 @@ class ASREngineManager:
             if key == self._current_type:
                 continue
             logger.info(f"[ASR] evict 引擎缓存: {key}")
-            self._engine_cache.pop(key, None)
+            evicted = self._engine_cache.pop(key, None)
+            if evicted is not None:
+                cls = type(evicted)
+                if getattr(cls, "_instance", None) is evicted:
+                    cls._instance = None
+                instances = getattr(cls, "_instances", None)
+                if isinstance(instances, dict):
+                    for inst_key, inst in list(instances.items()):
+                        if inst is evicted:
+                            instances.pop(inst_key, None)
+                for attr in ("asr_model", "vad_model", "model"):
+                    if hasattr(evicted, attr):
+                        setattr(evicted, attr, None)
         try:
             import gc
             gc.collect()
@@ -373,8 +453,8 @@ class ASREngineManager:
         engine_type = _normalize_engine_type(engine_type)
         previous_type = self._current_type
 
-        if engine_type not in VALID_ASR_ENGINE_TYPES:
-            error = f"Invalid ASR engine type: {engine_type}. Valid: {sorted(VALID_ASR_ENGINE_TYPES)}"
+        if not ASR_REGISTRY.contains(engine_type):
+            error = f"Invalid ASR engine type: {engine_type}. Valid: {sorted(ASR_REGISTRY.keys())}"
             return {"success": False, "error": error, "engine_type": engine_type}
 
         dep_status = _dependency_status(engine_type)

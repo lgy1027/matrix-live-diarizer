@@ -43,13 +43,39 @@ def rms_is_silent(audio_data: np.ndarray, threshold: float = 0.012) -> bool:
     return rms < threshold
 
 
+def resolve_torch_device(requested: str = "auto") -> str:
+    """Resolve torch device string ('auto'/'cuda'/'mps'/'cpu') consistently."""
+    req = (requested or "auto").lower()
+    if req == "auto":
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return "cuda:0"
+            if torch.backends.mps.is_available():
+                return "mps"
+        except Exception:
+            pass
+        return "cpu"
+    if req == "cuda":
+        return "cuda:0"
+    return req
+
+
 def evaluate_audio_quality(audio_data: np.ndarray) -> dict:
-    """返回与 Qwen 引擎兼容的粗略音频质量评分."""
+    """返回统一的音频质量评分与声学指标."""
     if audio_data is None or len(audio_data) == 0:
         return {"quality": "empty", "score": 0}
 
     rms = float(np.sqrt(np.mean(audio_data ** 2)))
     peak = float(np.max(np.abs(audio_data)))
+    dynamic_range = float(20 * np.log10(peak / (rms + 1e-10))) if rms > 0 else 0.0
+    zero_crossings = (
+        float(np.sum(np.abs(np.diff(np.sign(audio_data)))) / (2 * len(audio_data)))
+        if len(audio_data) > 1
+        else 0.0
+    )
+
     score = 100
     if rms < 0.005:
         score -= 40
@@ -57,6 +83,24 @@ def evaluate_audio_quality(audio_data: np.ndarray) -> dict:
         score -= 20
     elif rms > 0.5:
         score -= 30
+    if dynamic_range < 3:
+        score -= 20
     if peak < 1e-6:
         score = 0
-    return {"quality": "ok" if score >= 40 else "poor", "score": score, "rms": rms, "peak": peak}
+
+    if score >= 80:
+        quality = "excellent"
+    elif score >= 60:
+        quality = "good"
+    elif score >= 40:
+        quality = "fair"
+    else:
+        quality = "poor"
+    return {
+        "quality": quality,
+        "score": score,
+        "rms": rms,
+        "peak": peak,
+        "dynamic_range": dynamic_range,
+        "zero_crossing_rate": zero_crossings,
+    }

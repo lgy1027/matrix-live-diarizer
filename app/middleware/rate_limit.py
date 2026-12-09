@@ -14,6 +14,40 @@ import logging
 logger = logging.getLogger("Matrix_Core")
 
 
+def parse_trusted_networks(cidrs: list[str] | tuple[str, ...] | str):
+    raw = cidrs.split(",") if isinstance(cidrs, str) else cidrs
+    nets = []
+    for c in raw:
+        c = str(c).strip()
+        if not c:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(c, strict=False))
+        except ValueError:
+            pass
+    return nets
+
+
+def is_trusted_ip(ip_str: str, trusted_networks) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(ip in net for net in trusted_networks)
+
+
+def resolve_client_ip(direct_ip: str | None, headers, trusted_networks) -> str:
+    """Resolve client IP from XFF/X-Real-IP only when peer is a trusted proxy."""
+    if direct_ip and is_trusted_ip(direct_ip, trusted_networks):
+        forwarded = headers.get("X-Forwarded-For")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        real_ip = headers.get("X-Real-IP")
+        if real_ip:
+            return real_ip.strip()
+    return direct_ip or "unknown"
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """速率限制中间件
 
@@ -220,35 +254,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return response
     
     def _get_client_ip(self, request: Request) -> str:
-        """获取客户端真实 IP
-
-        只有当直连 IP 在 trusted_proxies 列表中,才采用 X-Forwarded-For 头。
-        防止客户端伪造 header 绕过限流。
-
-        local 模式直连恒为 loopback(命中默认 trusted_proxies),此时也采纳 XFF,
-        以支持"本机起反代再回连"的部署形态。local 威胁模型假定本机可信;若担心
-        本机进程伪造 XFF 绕限流,应切 lan/public 模式 + 显式配 TRUSTED_PROXIES。
-        """
         direct_ip = request.client.host if request.client else None
-
-        if direct_ip and self._is_trusted(direct_ip):
-            # 直连来自可信代理(如 nginx),允许采纳 X-Forwarded-For
-            forwarded = request.headers.get("X-Forwarded-For")
-            if forwarded:
-                return forwarded.split(",")[0].strip()
-            real_ip = request.headers.get("X-Real-IP")
-            if real_ip:
-                return real_ip
-
-        # 直连或不可信,直接用 socket peer
-        return direct_ip or "unknown"
+        return resolve_client_ip(direct_ip, request.headers, self._trusted_networks)
 
     def _is_trusted(self, ip_str: str) -> bool:
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            return False
-        for net in self._trusted_networks:
-            if ip in net:
-                return True
-        return False
+        return is_trusted_ip(ip_str, self._trusted_networks)

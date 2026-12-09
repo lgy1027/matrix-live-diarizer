@@ -36,7 +36,7 @@ def test_plaintext_database_api_key_is_ignored(monkeypatch):
     assert cfg.api_key == "env-secret"
 
 
-def test_settings_endpoint_rejects_persisting_api_key():
+def test_settings_endpoint_encrypts_api_key_at_rest():
     app = FastAPI()
     app.state.settings_repo = MemorySettings()
     app.include_router(llm_api.router)
@@ -54,8 +54,16 @@ def test_settings_endpoint_rejects_persisting_api_key():
         },
     )
 
-    assert response.status_code == 400
-    assert app.state.settings_repo.values == {}
+    assert response.status_code == 200
+    body = response.json()
+    assert body["has_api_key"] is True
+    assert "api_key" not in body
+    stored = app.state.settings_repo.values["llm.api_key"]
+    assert stored.startswith("enc:v1:")
+    assert "secret" not in stored
+    cfg, source, _ = llm_api._effective_llm_cfg(app.state.settings_repo)
+    assert source == "settings"
+    assert cfg.api_key == "secret"
 
 
 def _llm_app(values=None):

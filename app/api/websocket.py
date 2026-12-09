@@ -14,22 +14,59 @@ from app.constants import SYSTEM_SPEAKER
 from app.services import SessionContext
 from app.runtime import EngineSnapshot
 from app.services.realtime_auth import authenticate_websocket, ws_revalidate
-from engine.speaker.speaker_factory import get_engine_info
+from app.services.live_pipeline import (
+    DEFERRED_PROCESSOR_TIMEOUT_SECONDS,
+    LOUD_RMS_THRESHOLD,
+    PROCESSOR_DRAIN_TIMEOUT_SECONDS,
+    SILENCE_THRESHOLD_FRAMES,
+    SILENCE_THRESHOLD_SECONDS,
+    STATE_SILENCE,
+    STATE_SPEECH,
+    SeqCounter,
+    _FILLER_PATTERNS,
+    _current_asr_type,
+    _current_speaker_type,
+    _engine_device,
+    _offset_words,
+    _run_live_engines,
+    _strip_filler_words,
+    _words_for_incremental_text,
+    can_run_engine_pair_in_parallel,
+    classify_frame,
+    compute_skip_count,
+    next_state,
+    should_emit_segment,
+    should_push_transcribing,
+)
+
+__all__ = [
+    "router",
+    "validate_client_id",
+    "DEFERRED_PROCESSOR_TIMEOUT_SECONDS",
+    "LOUD_RMS_THRESHOLD",
+    "PROCESSOR_DRAIN_TIMEOUT_SECONDS",
+    "SILENCE_THRESHOLD_FRAMES",
+    "SILENCE_THRESHOLD_SECONDS",
+    "STATE_SILENCE",
+    "STATE_SPEECH",
+    "SeqCounter",
+    "_FILLER_PATTERNS",
+    "_current_asr_type",
+    "_current_speaker_type",
+    "_engine_device",
+    "_offset_words",
+    "_run_live_engines",
+    "_strip_filler_words",
+    "_words_for_incremental_text",
+    "can_run_engine_pair_in_parallel",
+    "classify_frame",
+    "compute_skip_count",
+    "next_state",
+    "should_emit_segment",
+    "should_push_transcribing",
+]
 
 logger = logging.getLogger("Matrix_Core")
-
-# 实时字幕里的填充词/语气词,提升可读性。
-# 只删独立出现的(前后是标点/空格/边界),避免误伤"这个方案"这类正常用法。
-_FILLER_PATTERNS = [
-    # 嗯/呃/啊 等单字语气词(独立位置: 字符串边界 或 前后是标点/空格)
-    r"(?:^|(?<=[,，。、\s]))[嗯呃啊唉哦哈嘿哟]{1,2}(?=[,，。、\s]|$)",
-    # 独立 "这个" 填充(后跟标点/空格/结束)
-    r"(?:^|(?<=[,，。、\s]))这个(?=[,，。、\s]|$)",
-    # 独立 "那个" 填充
-    r"(?:^|(?<=[,，。、\s]))那个(?=[,，。、\s]|$)",
-    # "就是说/讲讲"
-    r"(?:^|(?<=[,，。、\s]))就是[说讲]?下?(?=[,，。、\s]|$)",
-]
 
 router = APIRouter()
 
@@ -49,7 +86,9 @@ def validate_client_id(client_id: str) -> str:
 
 
 def _runtime_for(websocket: WebSocket):
-    return getattr(websocket.app.state, "runtime", None)
+    app = getattr(websocket, "app", None)
+    state = getattr(app, "state", None)
+    return getattr(state, "runtime", None)
 
 
 def _engine_snapshot(websocket: WebSocket) -> EngineSnapshot:
@@ -77,15 +116,23 @@ async def _ensure_live_meeting(
     meeting_id = getattr(websocket, "_meeting_id", None)
     if meeting_id:
         return meeting_id
-    default_title = f"实时记录-{time.strftime('%H%M%S')}"
-    meeting_id = await asyncio.to_thread(
-        websocket.app.state.meeting_repo.create,
-        source="live",
-        title=default_title,
-        processing_mode="quick",
-        status="processing",
-    )
-    websocket._meeting_id = meeting_id
+    lock = getattr(websocket, "_meeting_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        websocket._meeting_lock = lock
+    async with lock:
+        meeting_id = getattr(websocket, "_meeting_id", None)
+        if meeting_id:
+            return meeting_id
+        default_title = f"实时记录-{time.strftime('%H%M%S')}"
+        meeting_id = await asyncio.to_thread(
+            websocket.app.state.meeting_repo.create,
+            source="live",
+            title=default_title,
+            processing_mode="quick",
+            status="processing",
+        )
+        websocket._meeting_id = meeting_id
     if notify:
         await websocket.send_json(
             {"type": "meeting", "meeting_id": meeting_id, "title": default_title}
@@ -94,14 +141,26 @@ async def _ensure_live_meeting(
     return meeting_id
 
 
+def _open_wave_writer(audio_path: Path, sample_rate: int):
+    audio_path.parent.mkdir(parents=True, exist_ok=True)
+    writer = wave.open(str(audio_path), "wb")
+    writer.setnchannels(1)
+    writer.setsampwidth(2)
+    writer.setframerate(sample_rate)
+    return writer
+
+
 async def _append_live_audio(
     websocket: WebSocket, client_id: str, pcm_bytes: bytes
 ) -> None:
-    # per-connection 实时录音上限(对齐上传 upload_max_duration),防已鉴权
-    # WS 持续推 PCM 无限写盘(磁盘 DoS)。超限后停止写盘,不中断转写。
+    if len(pcm_bytes) % 2 != 0:
+        pcm_bytes = pcm_bytes[:-1]
+    if not pcm_bytes:
+        return
     max_samples = config.audio.upload_max_duration * config.audio.sample_rate
     samples_seen = getattr(websocket, "_received_audio_samples", 0)
-    if isinstance(samples_seen, int) and samples_seen > max_samples:
+    incoming_samples = len(pcm_bytes) // 2
+    if isinstance(samples_seen, int) and (samples_seen + incoming_samples) > max_samples:
         if not getattr(websocket, "_live_audio_capped", False):
             logger.warning(
                 "[WS] %s 实时录音超过 %ds 上限,停止写盘",
@@ -113,12 +172,10 @@ async def _append_live_audio(
     writer = getattr(websocket, "_audio_writer", None)
     if writer is None:
         live_dir = Path(config.storage.media_dir).resolve() / "live"
-        live_dir.mkdir(parents=True, exist_ok=True)
         audio_path = live_dir / f"{meeting_id}.wav"
-        writer = wave.open(str(audio_path), "wb")
-        writer.setnchannels(1)
-        writer.setsampwidth(2)
-        writer.setframerate(config.audio.sample_rate)
+        writer = await asyncio.to_thread(
+            _open_wave_writer, audio_path, config.audio.sample_rate
+        )
         websocket._audio_writer = writer
         websocket._audio_path = str(audio_path)
         await asyncio.to_thread(
@@ -126,7 +183,7 @@ async def _append_live_audio(
             meeting_id,
             audio_path=str(audio_path),
         )
-    writer.writeframesraw(pcm_bytes)
+    await asyncio.to_thread(writer.writeframesraw, pcm_bytes)
 
 
 def _close_live_audio(websocket: WebSocket) -> None:
@@ -160,274 +217,6 @@ def _unpack_audio_queue_item(item, fallback_offset: int) -> tuple[int, bytes]:
     return fallback_offset, item
 
 
-# 状态机常量(模块级,供测试 import)
-STATE_SILENCE = 0
-STATE_SPEECH = 1
-SILENCE_THRESHOLD_FRAMES = 8  # 3 帧(384ms)太短,自然换气就切碎;8 帧≈1024ms,
-                                          # 允许 1 秒停顿不切,响应略慢但段更完整。模块级常量便于测试覆盖。
-LOUD_RMS_THRESHOLD = 0.005    # 0.015 偏高,某些帧瞬时 RMS 跌到它就被判静音,buffer 累积不起来。
-SILENCE_THRESHOLD_SECONDS = 0.8
-PROCESSOR_DRAIN_TIMEOUT_SECONDS = 30.0
-# deferred processor 的最终放弃上限。WS 硬断连后,卡在推理中的 processor 用 shield
-# 等待(to_thread 无法取消)。若推理真死锁(MPS),shield 会无限等 → 推理槽被永久
-# 占有,新 live() 冻死。设上限:超时后放弃等待(接受可能的槽泄漏),解除活锁。
-# 远大于单次 ASR 推理正常耗时,只在真死锁时触发。
-DEFERRED_PROCESSOR_TIMEOUT_SECONDS = 120.0
-
-
-def classify_frame(chunk: np.ndarray, asr_engine_obj) -> bool:
-    """判断单帧是否为语音
-
-    纯函数化(供测试):两步判定
-    1. 能量门: RMS > 阈值 才走 VAD,否则直接判静音
-    2. VAD: 用 asr_engine.is_silent 精判
-
-    返回 True = 是语音帧
-    """
-    if chunk is None or len(chunk) == 0:
-        return False
-    chunk_rms = float(np.sqrt(np.mean(chunk ** 2)))
-    if chunk_rms <= LOUD_RMS_THRESHOLD:
-        return False
-    # 能量足够才走 VAD(节省 CPU)
-    if asr_engine_obj is None:
-        # 测试/无引擎情况:仅靠能量
-        return True
-    # silero-vad 对 2048 samples(128ms)单帧判定不稳,易假阳性判静音,导致
-    # buffer 永远凑不到 0.5s、Qwen3-ASR 收不到长音频而转写空。这里改用纯 RMS。
-    return not asr_engine_obj.is_silent(chunk, use_vad=False)
-
-
-def should_emit_segment(
-    state: int,
-    silence_count: int,
-    buffer_len: int,
-    sample_rate: int,
-    max_segment_seconds: float,
-    silence_threshold: int = SILENCE_THRESHOLD_FRAMES,
-    *,
-    silence_samples: int | None = None,
-) -> bool:
-    """判断当前帧后是否应该触发 ASR 识别
-
-    触发条件(任一):
-    1. STATE_SPEECH + 静音帧数 >= 阈值(语音段自然结束)
-    2. STATE_SPEECH + 缓冲长度 >= 上限(强制识别,防 OOM)
-    """
-    if state != STATE_SPEECH:
-        return False
-    silence_reached = (
-        silence_samples >= int(sample_rate * SILENCE_THRESHOLD_SECONDS)
-        if silence_samples is not None
-        else silence_count >= silence_threshold
-    )
-    if silence_reached:
-        return True
-    max_buffer = int(sample_rate * max_segment_seconds)
-    if buffer_len >= max_buffer:
-        return True
-    return False
-
-
-class SeqCounter:
-    """单调递增 seq 分配器,用于 transcribing/ASR 结果配对
-
-    协议:
-    - next() 分配一个新 seq(在 SILENCE→SPEECH 时调用,推 transcribing 占位消息)
-    - consume_pending() 取出并清空最近一次 next() 分配的 seq(在 ASR 完成时调用,让 ASR msg 与 transcribing 配对)
-    - 两次 next() 之间未 consume_pending() 是允许的:旧 pending 会被覆盖(与 spec "同一时刻仅 1 个占位段" 对齐)
-    """
-
-    def __init__(self) -> None:
-        self._n = 0
-        self._pending: int | None = None
-
-    def next(self) -> int:
-        """分配并记住一个新 seq(用于 transcribing 占位)"""
-        self._n += 1
-        self._pending = self._n
-        return self._n
-
-    def consume_pending(self) -> int:
-        """返回最近一次 next() 分配的 seq;若没有 pending(老消息/异常路径)返 0
-
-        0 作为 sentinel 表示 "该消息没有 transcribing 配对" (前端可忽略 seq 字段或创建新段)
-        """
-        if self._pending is None:
-            return 0
-        v = self._pending
-        self._pending = None
-        return v
-
-
-def should_push_transcribing(prev_state: int, new_state: int) -> bool:
-    """判断是否应推 transcribing 占位消息
-
-    仅在 SILENCE→SPEECH 状态切换时返回 True,即"用户开始说话"那一帧。
-    """
-    return prev_state == STATE_SILENCE and new_state == STATE_SPEECH
-
-
-def next_state(state: int, is_speech: bool) -> int:
-    """状态机推进: SILENCE ↔ SPEECH
-
-    SILENCE + speech → SPEECH
-    SPEECH + speech  → SPEECH(不变)
-    SPEECH + silence → SPEECH(还在累积,等 silence_threshold 触发识别)
-    SILENCE + silence → SILENCE
-    """
-    if state == STATE_SILENCE and is_speech:
-        return STATE_SPEECH
-    return state
-
-
-def _strip_filler_words(text: str) -> str:
-    """删除独立位置的填充词/语气词,提升实时字幕可读性。
-
-    只删独立位置(前后是标点/空格/边界),避免误伤"这个方案"等正常用法。
-    例: "嗯,我们今天讨论一下,呃,语音识别" → "我们今天讨论一下,语音识别"
-    保留句末标点,只清掉因删除产生的孤立尾逗号。
-    """
-    if not text:
-        return text
-    out = text
-    for pattern in _FILLER_PATTERNS:
-        out = re.sub(pattern, "", out)
-    # 连续逗号压成单个
-    out = re.sub(r"[,，]{2,}", ",", out)
-    # 多个空格压成单个
-    out = re.sub(r"[ \t]+", " ", out)
-    # 清理因删除导致的孤立前导/后置逗号(保留句号/问号/感叹号)
-    out = re.sub(r"^\s*[,，]\s*", "", out)
-    out = re.sub(r"[,，]\s*$", "", out)
-    return out.strip()
-
-
-def _offset_words(words, offset: float):
-    """把 segment 内相对 words 时间戳偏移到会话时间轴."""
-    if not words:
-        return None
-    shifted = []
-    for item in words:
-        if not isinstance(item, dict):
-            continue
-        copied = dict(item)
-        try:
-            copied["start"] = float(copied.get("start", 0)) + offset
-            copied["end"] = float(copied.get("end", 0)) + offset
-        except (TypeError, ValueError):
-            pass
-        shifted.append(copied)
-    return shifted or None
-
-
-def _words_for_incremental_text(words, full_text: str, incremental_text: str):
-    """仅在能精确证明 word 序列对应增量文本时保留时间戳。
-
-    ASR 的重叠窗口通常返回完整文本，而产品只输出新增后缀。若无法在 word
-    边界精确切出该后缀，宁可丢弃 words，也不能保存与文本不一致的时间戳。
-    """
-    if not words or not incremental_text:
-        return None
-    if incremental_text == full_text:
-        return words
-    if not full_text.endswith(incremental_text):
-        return None
-
-    prefix = full_text[: -len(incremental_text)]
-    consumed = ""
-    for index, item in enumerate(words):
-        if not isinstance(item, dict):
-            return None
-        token = item.get("text", item.get("word"))
-        if not isinstance(token, str):
-            return None
-        consumed += token
-        if consumed == prefix:
-            suffix = words[index + 1 :]
-            suffix_text = "".join(
-                str(word.get("text", word.get("word", "")))
-                for word in suffix
-                if isinstance(word, dict)
-            )
-            return suffix if suffix and suffix_text == incremental_text else None
-        if not prefix.startswith(consumed):
-            return None
-    return None
-
-
-def _engine_device(engine: object) -> str:
-    value = getattr(engine, "device", None)
-    if value is None:
-        value = getattr(engine, "_device", None)
-    return str(value or "unknown").lower()
-
-
-def can_run_engine_pair_in_parallel(asr: object, speaker: object) -> bool:
-    """Parallelize only when adapters explicitly declare compatible devices."""
-    asr_device = _engine_device(asr)
-    speaker_device = _engine_device(speaker)
-    if "unknown" in {asr_device, speaker_device}:
-        return False
-    if "cpu" in {asr_device, speaker_device}:
-        return True
-    return asr_device != speaker_device
-
-
-async def _run_live_engines(engines: EngineSnapshot, audio_data: np.ndarray):
-    """Run independent ASR and speaker providers without early slot release."""
-    async def call_asr():
-        try:
-            return await engines.asr.run_asr(audio_data, use_preprocessing=True)
-        except Exception as exc:
-            return exc
-
-    async def call_speaker():
-        try:
-            return await asyncio.to_thread(engines.speaker.extract_feat, audio_data)
-        except Exception as exc:
-            return exc
-
-    if can_run_engine_pair_in_parallel(engines.asr, engines.speaker):
-        return await asyncio.gather(call_asr(), call_speaker())
-    return await call_asr(), await call_speaker()
-
-
-def _current_asr_type() -> str:
-    try:
-        from engine.asr import get_asr_engine_info
-        return str(get_asr_engine_info().get("type") or config.audio.asr_engine)
-    except Exception:
-        return config.audio.asr_engine
-
-
-def _current_speaker_type() -> str:
-    try:
-        return str(get_engine_info().get("type") or config.speaker.engine_type)
-    except Exception:
-        return config.speaker.engine_type
-
-
-def compute_skip_count(queue_size: int, threshold: int, keep_recent: int = 25) -> int:
-    """队列满时,计算要跳过的旧帧数(保留最近 N 帧)
-
-    跳帧策略:当队列堆积超过阈值,丢弃旧帧防止 OOM
-    - queue_size <= threshold: 0 (不跳帧,正常处理)
-    - queue_size > threshold: 跳过 queue_size - keep_recent 帧
-      默认 keep_recent=25 ≈ 0.5s(50fps 帧率 @ 20ms)
-
-    只保留 1 帧在极速发送场景(0.1ms 间隔 1000 帧)下占比 0.005%,ASR 凑不
-    到完整语音段而识别空。保留 0.5s(25 帧)既能防 OOM 又留足上下文。
-
-    纯函数化(供测试):只依赖入参,不触碰真实队列
-    """
-    if queue_size <= threshold:
-        return 0
-    # 至少保留 1 帧(防止 keep_recent=0 时跳过全部)
-    keep = max(1, min(keep_recent, queue_size))
-    return queue_size - keep
-
-
 async def queue_monitor(queue: asyncio.Queue, client_id: str, stop_event: asyncio.Event):
     """队列监控：定期打印队列状态"""
     try:
@@ -442,6 +231,50 @@ async def queue_monitor(queue: asyncio.Queue, client_id: str, stop_event: asynci
             size = queue.qsize()
             if size > 0:
                 logger.info(f"[QUEUE] {client_id} size={size}/{queue.maxsize}")
+
+
+async def _emit_partial_preview(
+    websocket: WebSocket,
+    engines: EngineSnapshot,
+    audio_data: np.ndarray,
+    seq: int,
+    stop_event: asyncio.Event,
+) -> None:
+    """Run lightweight ASR-only partial preview without blocking frame intake."""
+    if not seq or stop_event.is_set() or len(audio_data) < 1600:
+        return
+    runtime = _runtime_for(websocket)
+    if runtime is None:
+        return
+    try:
+        async with runtime.inference.live():
+            if stop_event.is_set():
+                return
+            seq_counter = getattr(websocket, "_seq_counter", None)
+            if seq_counter is not None and getattr(seq_counter, "current", 0) != seq:
+                return
+            asr_task = asyncio.create_task(
+                engines.asr.run_asr(audio_data, use_preprocessing=False)
+            )
+            try:
+                asr_result = await asyncio.shield(asr_task)
+            except asyncio.CancelledError:
+                await asr_task
+                raise
+        from engine.asr.contracts import normalize_asr_result
+
+        norm = normalize_asr_result(asr_result, audio_duration=len(audio_data) / 16000.0)
+        text = _strip_filler_words((norm.get("text") or "").strip())
+        if not text or stop_event.is_set():
+            return
+        seq_counter = getattr(websocket, "_seq_counter", None)
+        if seq_counter is not None and getattr(seq_counter, "current", 0) != seq:
+            return
+        await websocket.send_json({"type": "partial", "seq": seq, "text": text})
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("[PARTIAL] 局部预览跳过", exc_info=True)
 
 
 async def audio_processor(
@@ -476,8 +309,9 @@ async def audio_processor(
     # 语音活动状态机
     state = STATE_SILENCE
 
-    # 语音累积缓冲区
-    speech_buffer = np.array([], dtype=np.float32)
+    # 语音累积缓冲区 (O(1) list append, emit 时一次性 concatenate)
+    speech_chunks: list[np.ndarray] = []
+    speech_samples = 0
 
     # 静音帧计数（用于判断语音结束）
     silence_frame_count = 0
@@ -492,6 +326,57 @@ async def audio_processor(
     samples_seen = 0
     speech_start_sample = 0
     last_processed_end_sample = None
+    last_partial_samples = 0
+    partial_task: asyncio.Task | None = None
+
+    segment_queue: asyncio.Queue = asyncio.Queue()
+
+    async def _segment_worker() -> None:
+        while True:
+            item = await segment_queue.get()
+            if item is None:
+                segment_queue.task_done()
+                break
+            speech_buf, seg_start, reset_after = item
+            try:
+                await _process_speech_segment(
+                    websocket,
+                    ctx,
+                    speech_buf,
+                    client_id,
+                    sample_rate,
+                    segment_start_time=seg_start,
+                )
+                if reset_after == "full":
+                    ctx.last_full_text = ""
+                    engines.speaker.reset_buffer(
+                        getattr(websocket, "_speaker_scope", client_id)
+                    )
+                    logger.info(f"[RESET] {client_id} 语义重置（语音段结束）")
+                elif reset_after == "speaker_only":
+                    engines.speaker.reset_buffer(
+                        getattr(websocket, "_speaker_scope", client_id)
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[PROCESSOR] 后台段处理失败: {exc}")
+            finally:
+                segment_queue.task_done()
+
+    def _cancel_partial() -> None:
+        nonlocal partial_task
+        if partial_task is not None and not partial_task.done():
+            partial_task.cancel()
+        partial_task = None
+
+    def _enqueue_segment(
+        speech_buf: np.ndarray, seg_start: float, reset_after: str = "none"
+    ) -> None:
+        _cancel_partial()
+        segment_queue.put_nowait((speech_buf, seg_start, reset_after))
+
+    segment_worker_task = asyncio.create_task(_segment_worker())
 
     # Once receiving stops, drain every frame the server already accepted.
     while not stop_event.is_set() or not queue.empty():
@@ -513,23 +398,15 @@ async def audio_processor(
             item = await asyncio.wait_for(queue.get(), timeout=0.1 if stop_event.is_set() else 1.0)
         except asyncio.TimeoutError:
             # 超时且有待处理的语音，强制识别
-            if len(speech_buffer) > 0:
-                await _process_speech_segment(
-                    websocket, ctx, speech_buffer, client_id, sample_rate,
-                    segment_start_time=speech_start_sample / sample_rate,
-                )
-                speech_buffer = np.array([], dtype=np.float32)
-                # 超时只是"队列暂空",flush 出去的文本已入库。
-                # 若在此重置 last_full_text,下一段 ASR 返回的含旧前缀文本
-                # (0.5s 上下文 / 短间隔重复语气词)会因基准清空被当增量重发
-                # → 前端看到重复字。故超时 flush 后保留 last_full_text 作为
-                # 下一段增量合并基准(state 切回 SILENCE 但上下文不丢);只有
-                # 静音触发的自然段结束才重置 last_full_text(见下文 STATE_SILENCE 切换)。
+            if speech_samples > 0:
+                speech_buffer = np.concatenate(speech_chunks) if speech_chunks else np.array([], dtype=np.float32)
+                _enqueue_segment(speech_buffer, speech_start_sample / sample_rate, "speaker_only")
+                speech_chunks = []
+                speech_samples = 0
+                last_partial_samples = 0
                 state = STATE_SILENCE
                 silence_frame_count = 0
                 silence_sample_count = 0
-                scope = getattr(websocket, "_speaker_scope", client_id)
-                engines.speaker.reset_buffer(scope)
             if stop_event.is_set() and queue.empty():
                 break
             continue
@@ -561,17 +438,17 @@ async def audio_processor(
             last_processed_end_sample is not None
             and chunk_start_sample > last_processed_end_sample
         ):
-            if state == STATE_SPEECH and len(speech_buffer) > sample_rate * 0.1:
-                await _process_speech_segment(
-                    websocket, ctx, speech_buffer, client_id, sample_rate,
-                    segment_start_time=speech_start_sample / sample_rate,
-                )
+            if state == STATE_SPEECH and speech_samples > sample_rate * 0.1:
+                speech_buffer = np.concatenate(speech_chunks) if speech_chunks else np.array([], dtype=np.float32)
+                _enqueue_segment(speech_buffer, speech_start_sample / sample_rate, "full")
+            else:
+                _enqueue_segment(np.array([], dtype=np.float32), 0.0, "full")
             state = STATE_SILENCE
-            speech_buffer = np.array([], dtype=np.float32)
+            speech_chunks = []
+            speech_samples = 0
+            last_partial_samples = 0
             silence_frame_count = 0
             silence_sample_count = 0
-            ctx.last_full_text = ""
-            engines.speaker.reset_buffer(getattr(websocket, "_speaker_scope", client_id))
         last_processed_end_sample = chunk_end_sample
 
         # 调用纯函数 classify_frame(单帧 VAD 判定)
@@ -580,9 +457,11 @@ async def audio_processor(
         # 状态机处理
         if state == STATE_SILENCE:
             if is_speech_chunk:
-                # 静音 → 语音：开始累积
+                # 持续语音：累积
                 state = STATE_SPEECH
-                speech_buffer = chunk.copy()
+                speech_chunks = [chunk.copy()]
+                speech_samples = len(chunk)
+                last_partial_samples = 0
                 speech_start_sample = chunk_start_sample
                 silence_frame_count = 0
                 silence_sample_count = 0
@@ -616,29 +495,48 @@ async def audio_processor(
         
         elif state == STATE_SPEECH:
             if is_speech_chunk:
-                # 持续语音：累积
-                speech_buffer = np.concatenate([speech_buffer, chunk])
+                # 持续语音：累积 (O(1) list append, emit 时一次性拼接)
+                speech_chunks.append(chunk)
+                speech_samples += len(chunk)
                 silence_frame_count = 0
                 silence_sample_count = 0
                 last_active_time = time.time()
 
                 # 缓冲区达到上限：强制识别
                 if should_emit_segment(
-                    state, silence_frame_count, len(speech_buffer),
+                    state, silence_frame_count, speech_samples,
                     sample_rate, max_segment_seconds,
                     silence_samples=silence_sample_count,
                 ):
                     logger.debug(f"[PROCESSOR] {client_id} 达到上限，强制识别")
-                    await _process_speech_segment(
-                        websocket, ctx, speech_buffer, client_id, sample_rate,
-                        segment_start_time=speech_start_sample / sample_rate,
-                    )
-                    # 保留最后 0.5 秒作为上下文。last_full_text 不重置——
-                    # 下一段 ASR 返回含旧前缀文本时,get_incremental_text 走
-                    # 去重逻辑避免 carryover 重复(与超时 flush 路径一致)。
+                    speech_buffer = np.concatenate(speech_chunks) if speech_chunks else np.array([], dtype=np.float32)
+                    _enqueue_segment(speech_buffer, speech_start_sample / sample_rate, "none")
                     keep_samples = int(sample_rate * 0.5)
-                    speech_buffer = speech_buffer[-keep_samples:] if len(speech_buffer) > keep_samples else np.array([], dtype=np.float32)
-                    speech_start_sample = max(chunk_end_sample - len(speech_buffer), 0)
+                    if len(speech_buffer) > keep_samples:
+                        tail = speech_buffer[-keep_samples:]
+                        speech_chunks = [tail]
+                        speech_samples = len(tail)
+                    else:
+                        speech_chunks = []
+                        speech_samples = 0
+                    last_partial_samples = speech_samples
+                    speech_start_sample = max(chunk_end_sample - speech_samples, 0)
+                elif (
+                    _runtime_for(websocket) is not None
+                    and _engine_device(engines.asr) != "remote"
+                    and speech_samples >= int(sample_rate * 1.1)
+                    and (speech_samples - last_partial_samples) >= int(sample_rate * 0.9)
+                    and segment_queue.empty()
+                    and (partial_task is None or partial_task.done())
+                ):
+                    last_partial_samples = speech_samples
+                    seq_counter = getattr(websocket, "_seq_counter", None)
+                    seq = getattr(seq_counter, "current", 0) if seq_counter is not None else 0
+                    if seq:
+                        snapshot = np.concatenate(speech_chunks)
+                        partial_task = asyncio.create_task(
+                            _emit_partial_preview(websocket, engines, snapshot, seq, stop_event)
+                        )
 
             else:
                 # 语音中检测到静音帧
@@ -649,44 +547,139 @@ async def audio_processor(
 
                 # 连续静音帧达到阈值：语音结束
                 if should_emit_segment(
-                    state, silence_frame_count, len(speech_buffer),
+                    state, silence_frame_count, speech_samples,
                     sample_rate, max_segment_seconds,
                     silence_samples=silence_sample_count,
                 ):
                     logger.debug(f"[PROCESSOR] {client_id} 语音结束，开始识别")
                     
                     # 触发 ASR
-                    if len(speech_buffer) > sample_rate * 0.1:  # 至少 0.1 秒
-                        await _process_speech_segment(
-                            websocket, ctx, speech_buffer, client_id, sample_rate,
-                            segment_start_time=speech_start_sample / sample_rate,
-                        )
+                    if speech_samples > sample_rate * 0.1:  # 至少 0.1 秒
+                        speech_buffer = np.concatenate(speech_chunks) if speech_chunks else np.array([], dtype=np.float32)
+                        _enqueue_segment(speech_buffer, speech_start_sample / sample_rate, "full")
+                    else:
+                        _enqueue_segment(np.array([], dtype=np.float32), 0.0, "full")
                     
                     # 重置状态
                     state = STATE_SILENCE
-                    speech_buffer = np.array([], dtype=np.float32)
+                    speech_chunks = []
+                    speech_samples = 0
+                    last_partial_samples = 0
                     silence_frame_count = 0
                     silence_sample_count = 0
-                    ctx.last_full_text = ""  # 语音段结束，重置上下文
-                    engines.speaker.reset_buffer(getattr(websocket, "_speaker_scope", client_id))
-                    logger.info(f"[RESET] {client_id} 语义重置（语音段结束）")
+
+    if partial_task is not None and not partial_task.done():
+        partial_task.cancel()
+        try:
+            await partial_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     # 退出前 flush 残余 buffer,避免短音频(<1.5s)在 close 时被丢。
     # 触发条件:仍处 SPEECH(累积了语音但没等到静音阈值)或 buffer 非空。
-    if state == STATE_SPEECH and len(speech_buffer) > sample_rate * 0.1:
-        logger.debug(f"[PROCESSOR] {client_id} 退出前 flush 残余 buffer ({len(speech_buffer)/sample_rate:.2f}s)")
-        try:
-            await _process_speech_segment(
-                websocket, ctx, speech_buffer, client_id, sample_rate,
-                segment_start_time=speech_start_sample / sample_rate,
-            )
-        except Exception as e:
-            logger.warning(f"[PROCESSOR] flush 失败: {e}")
+    if state == STATE_SPEECH and speech_samples > sample_rate * 0.1:
+        logger.debug(f"[PROCESSOR] {client_id} 退出前 flush 残余 buffer ({speech_samples/sample_rate:.2f}s)")
+        speech_buffer = np.concatenate(speech_chunks) if speech_chunks else np.array([], dtype=np.float32)
+        _enqueue_segment(speech_buffer, speech_start_sample / sample_rate, "none")
+
+    segment_queue.put_nowait(None)
+    try:
+        await segment_worker_task
+    except Exception as e:
+        logger.warning(f"[PROCESSOR] flush 失败: {e}")
 
     # 打印统计
     if total_frames > 0:
         skip_rate = skipped_frames / total_frames * 100
         logger.info(f"[STATS] {client_id} frames={total_frames}, skipped={skipped_frames} ({skip_rate:.1f}%)")
+
+
+async def _match_live_person_hint(
+    websocket: WebSocket,
+    speaker_engine: object,
+    spk_id: str,
+    embedding: np.ndarray,
+    audio_duration: float,
+) -> tuple[str | None, str | None, str | None]:
+    """Match a live speaker cluster against enrolled people with 15s cache."""
+    people_repo = getattr(websocket.app.state, "people_repo", None)
+    if people_repo is None or not hasattr(people_repo, "matching_samples"):
+        return None, None, None
+    try:
+        from app.services.voice_matcher import classify_person_match
+        from engine.speaker.speaker_factory import embedding_model_id
+
+        vec = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        if not vec.size:
+            return None, None, None
+        model_id = embedding_model_id(speaker_engine, int(vec.size))
+        now = time.monotonic()
+        cache = getattr(websocket, "_live_people_cache", None)
+        if not cache or cache.get("model_id") != model_id or (now - cache["ts"]) > 15.0:
+            samples = await asyncio.to_thread(
+                people_repo.matching_samples, model_id, int(vec.size)
+            )
+            people_rows = (
+                await asyncio.to_thread(people_repo.list)
+                if hasattr(people_repo, "list")
+                else []
+            )
+            names = {row["id"]: row["name"] for row in people_rows if row.get("id")}
+            cache = {"ts": now, "model_id": model_id, "samples": samples, "names": names}
+            websocket._live_people_cache = cache
+        if not cache["samples"]:
+            return None, None, None
+
+        durations = getattr(websocket, "_live_spk_durations", None)
+        if durations is None:
+            durations = {}
+            websocket._live_spk_durations = durations
+        durations[spk_id] = durations.get(spk_id, 0.0) + audio_duration
+
+        centroids = getattr(websocket, "_live_spk_centroids", None)
+        if centroids is None:
+            centroids = {}
+            websocket._live_spk_centroids = centroids
+        v_norm = float(np.linalg.norm(vec))
+        if v_norm > 1e-8 and np.isfinite(vec).all():
+            unit_vec = vec / v_norm
+            weight = max(0.5, min(float(audio_duration), 10.0))
+            prev = centroids.get(spk_id)
+            if prev is None or prev[0].size != unit_vec.size:
+                centroids[spk_id] = (unit_vec, weight)
+            else:
+                prev_vec, prev_w = prev
+                total_w = min(prev_w + weight, 60.0)
+                blended = prev_vec * (prev_w / total_w) + unit_vec * (weight / total_w)
+                b_norm = float(np.linalg.norm(blended))
+                if b_norm > 1e-8:
+                    centroids[spk_id] = (blended / b_norm, total_w)
+        query_vec = centroids[spk_id][0] if spk_id in centroids else vec
+
+        if durations[spk_id] < 1.5:
+            return None, None, None
+
+        threshold, margin = config.speaker.person_match_policy(model_id)
+        auto_threshold, auto_margin = config.speaker.person_auto_match_policy(model_id)
+        decision = classify_person_match(
+            query_vec,
+            cache["samples"],
+            model_id=model_id,
+            speech_duration=durations[spk_id],
+            suggestion_threshold=threshold,
+            suggestion_margin=margin,
+            auto_threshold=auto_threshold,
+            auto_margin=auto_margin,
+        )
+        if decision.person_id:
+            return (
+                decision.person_id,
+                cache["names"].get(decision.person_id),
+                decision.status,
+            )
+    except Exception:
+        logger.debug("[WS] 实时人物声纹提示跳过", exc_info=True)
+    return None, None, None
 
 
 async def _process_speech_segment(
@@ -835,6 +828,16 @@ async def _process_speech_segment(
                         "unknown" if spk_id == "Spk_unknown" else "provisional"
                     ),
                 }
+                if embedding is not None and spk_id != "Spk_unknown":
+                    pid, pname, pstatus = await _match_live_person_hint(
+                        websocket, engines.speaker, spk_id, embedding, audio_duration
+                    )
+                    if pid:
+                        msg["suggested_person_id"] = pid
+                        if pname:
+                            msg["person_name"] = pname
+                        if pstatus == "auto_matched":
+                            msg["speaker_state"] = "final"
                 if incremental_words:
                     msg["words"] = absolute_words
                 await websocket.send_json(msg)
@@ -1081,10 +1084,14 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
             msg_type = message.get("type")
 
             if msg_type == "websocket.receive":
-                if "text" in message:
+                if message.get("text") is not None:
                     # 文本命令：{"action": "rename", "title": "..."}
                     try:
                         cmd = json.loads(message["text"])
+                        if isinstance(cmd, dict) and cmd.get("action") == "stop":
+                            logger.info(f"[RECEIVER] {client_id} 收到停止指令，开始排空尾音")
+                            stop_event.set()
+                            break
                         if isinstance(cmd, dict) and cmd.get("action") == "rename":
                             new_title = str(cmd.get("title") or "").strip()
                             meeting_id = await _ensure_live_meeting(
@@ -1110,7 +1117,7 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                         logger.debug(f"[WS] 文本命令解析失败: {e}")
                     continue  # 跳过后续 bytes 处理
 
-                if "bytes" in message:
+                if message.get("bytes") is not None:
                     data = message["bytes"]
                     try:
                         await _append_live_audio(websocket, client_id, data)
@@ -1166,6 +1173,11 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                 )
         except asyncio.CancelledError:
             logger.warning("[WS] %s 关停中断清理, 强制收尾 live 资源", client_id)
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except (asyncio.CancelledError, Exception):
+                pass
             _close_live_audio(websocket)
             try:
                 await _finalize_live_session(websocket, client_id)

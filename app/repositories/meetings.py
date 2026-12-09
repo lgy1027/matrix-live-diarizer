@@ -135,6 +135,7 @@ class MeetingRepository:
         processing_mode: str = "meeting",
         original_filename: str | None = None,
         audio_path: str | None = None,
+        duration_sec: float = 0,
         status: str = "draft",
     ) -> tuple[str, str]:
         """Create meeting + job atomically in one transaction."""
@@ -144,11 +145,11 @@ class MeetingRepository:
             conn.execute(
                 """INSERT INTO meetings
                    (id, source, status, title, original_filename, audio_path,
-                    processing_mode, diarization_status)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    duration_sec, processing_mode, diarization_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     meeting_id, source, status, title, original_filename,
-                    audio_path, processing_mode,
+                    audio_path, duration_sec, processing_mode,
                     "pending" if processing_mode == "meeting" else "not_requested",
                 ),
             )
@@ -261,11 +262,15 @@ class MeetingRepository:
 
     def delete(self, meeting_id: str, *, delete_audio: bool = True) -> bool:
         """Unconditionally delete a meeting (internal cleanup/migration use)."""
-        meeting = self.get(meeting_id)
-        if meeting is None:
-            return False
-        audio_path = meeting.get("audio_path")
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT audio_path FROM meetings WHERE id = ?", (meeting_id,)
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            audio_path = row["audio_path"]
             conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
             conn.commit()
         if delete_audio and audio_path:
@@ -471,31 +476,38 @@ class MeetingRepository:
                     "DELETE FROM transcript_segments WHERE meeting_id = ?",
                     (meeting_id,),
                 )
-                inserted_ids = []
-                for segment in normalized_segments:
-                    speaker_label = segment["speaker_label"]
-                    words = segment["words"]
-                    cursor = conn.execute(
-                        """INSERT INTO transcript_segments
-                           (meeting_id, segment_index, meeting_speaker_id, text,
-                            start_time, end_time, confidence, words_json)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            meeting_id,
-                            segment["segment_index"],
-                            existing_speakers.get(str(speaker_label))
-                            if speaker_label is not None
-                            else None,
-                            segment["text"],
-                            segment["start_time"],
-                            segment["end_time"],
-                            segment["confidence"],
-                            json.dumps(words, ensure_ascii=False)
-                            if words is not None
-                            else None,
-                        ),
+                segment_rows = [
+                    (
+                        meeting_id,
+                        segment["segment_index"],
+                        existing_speakers.get(str(segment["speaker_label"]))
+                        if segment["speaker_label"] is not None
+                        else None,
+                        segment["text"],
+                        segment["start_time"],
+                        segment["end_time"],
+                        segment["confidence"],
+                        json.dumps(segment["words"], ensure_ascii=False)
+                        if segment["words"] is not None
+                        else None,
                     )
-                    inserted_ids.append(cursor.lastrowid)
+                    for segment in normalized_segments
+                ]
+                conn.executemany(
+                    """INSERT INTO transcript_segments
+                       (meeting_id, segment_index, meeting_speaker_id, text,
+                        start_time, end_time, confidence, words_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    segment_rows,
+                )
+                inserted_ids = [
+                    row[0]
+                    for row in conn.execute(
+                        """SELECT id FROM transcript_segments
+                           WHERE meeting_id = ? ORDER BY segment_index ASC""",
+                        (meeting_id,),
+                    ).fetchall()
+                ]
 
                 if used_labels:
                     placeholders = ",".join("?" for _ in used_labels)
@@ -584,6 +596,7 @@ class MeetingRepository:
 
     def finalize_live(self, meeting_id: str) -> bool:
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             segment_count = conn.execute(
                 "SELECT COUNT(*) FROM transcript_segments WHERE meeting_id = ?",
                 (meeting_id,),
@@ -652,6 +665,7 @@ class MeetingRepository:
         self, meeting_id: str, note_type: str, content: str, source: str = "local"
     ) -> dict:
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """INSERT INTO meeting_notes (meeting_id, note_type, content, source)
                    VALUES (?, ?, ?, ?)
@@ -668,10 +682,13 @@ class MeetingRepository:
         return dict(row)
 
     def detail(self, meeting_id: str) -> Optional[dict]:
-        meeting = self.get(meeting_id)
-        if meeting is None:
-            return None
         with self.db.connect() as conn:
+            meeting_row = conn.execute(
+                "SELECT * FROM meetings WHERE id = ?", (meeting_id,)
+            ).fetchone()
+            if meeting_row is None:
+                return None
+            meeting = self._parse_meeting(meeting_row)
             segments = conn.execute(
                 """SELECT ts.*, ms.label AS speaker_label, ms.person_id,
                           ms.manually_confirmed, ms.confidence, ms.identity_status,
@@ -790,15 +807,16 @@ class MeetingRepository:
                    VALUES (?, ?, ?, 'anonymous')""",
                 (new_id, meeting_id, f"{source['label']}_split_{uuid.uuid4().hex[:8]}"),
             )
-            placeholders = ",".join("?" for _ in segment_ids)
-            conn.execute(
-                f"""UPDATE transcript_segments
-                    SET meeting_speaker_id = ?, manually_edited = 1,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE meeting_id = ? AND meeting_speaker_id = ?
-                      AND id IN ({placeholders})""",
-                [new_id, meeting_id, source_id, *segment_ids],
-            )
+            if segment_ids:
+                placeholders = ",".join("?" for _ in segment_ids)
+                conn.execute(
+                    f"""UPDATE transcript_segments
+                        SET meeting_speaker_id = ?, manually_edited = 1,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE meeting_id = ? AND meeting_speaker_id = ?
+                          AND id IN ({placeholders})""",
+                    [new_id, meeting_id, source_id, *segment_ids],
+                )
             conn.commit()
         return new_id
 
@@ -883,8 +901,9 @@ class MeetingRepository:
         fts_q = re.sub(r"[^\w一-鿿]+", " ", query, flags=re.UNICODE).strip()
         fts_q = re.sub(r"\b(AND|OR|NOT|NEAR)\b", " ", fts_q, flags=re.IGNORECASE).strip()
         fts_results: list[dict] = []
-        if fts_q:
-            with self.db.connect() as conn:
+        like_results: list[dict] = []
+        with self.db.connect() as conn:
+            if fts_q:
                 sql = """SELECT ts.id AS segment_id, ts.meeting_id, ts.text,
                                 ts.start_time, ts.end_time, m.title AS meeting_title,
                                 CASE WHEN ms.identity_status IN ('auto_matched', 'confirmed')
@@ -905,27 +924,26 @@ class MeetingRepository:
                     # 畸形 MATCH 语法(trigram 分词边界)降级到 LIKE 兜底,不返 500。
                     fts_results = []
 
-        # 2. LIKE 兜底(2 字/特殊字符场景);转义通配符,与 list() 一致。
-        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        like_results: list[dict] = []
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """SELECT ts.id AS segment_id, ts.meeting_id, ts.text,
-                          ts.start_time, ts.end_time, m.title AS meeting_title,
-                          CASE WHEN ms.identity_status IN ('auto_matched', 'confirmed')
-                                    OR (ms.identity_status IS NULL AND ms.manually_confirmed = 1)
-                               THEN COALESCE(p.name, ms.label)
-                               ELSE ms.label END AS speaker_name
-                   FROM transcript_segments ts
-                   JOIN meetings m ON m.id = ts.meeting_id
-                   LEFT JOIN meeting_speakers ms ON ms.id = ts.meeting_speaker_id
-                   LEFT JOIN people p ON p.id = ms.person_id
-                   WHERE ts.text LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\'
-                   ORDER BY m.created_at DESC, ts.segment_index ASC
-                   LIMIT ?""",
-                (f"%{escaped}%", f"%{escaped}%", limit),
-            ).fetchall()
-            like_results = [_join_cols(dict(r)) for r in rows]
+            # 2. LIKE 兜底(2 字/特殊字符或 FTS 结果不足 limit 时);转义通配符,与 list() 一致。
+            if len(fts_results) < limit:
+                escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                rows = conn.execute(
+                    """SELECT ts.id AS segment_id, ts.meeting_id, ts.text,
+                              ts.start_time, ts.end_time, m.title AS meeting_title,
+                              CASE WHEN ms.identity_status IN ('auto_matched', 'confirmed')
+                                        OR (ms.identity_status IS NULL AND ms.manually_confirmed = 1)
+                                   THEN COALESCE(p.name, ms.label)
+                                   ELSE ms.label END AS speaker_name
+                       FROM transcript_segments ts
+                       JOIN meetings m ON m.id = ts.meeting_id
+                       LEFT JOIN meeting_speakers ms ON ms.id = ts.meeting_speaker_id
+                       LEFT JOIN people p ON p.id = ms.person_id
+                       WHERE ts.text LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\'
+                       ORDER BY m.created_at DESC, ts.segment_index ASC
+                       LIMIT ?""",
+                    (f"%{escaped}%", f"%{escaped}%", limit),
+                ).fetchall()
+                like_results = [_join_cols(dict(r)) for r in rows]
 
         # 3. UNION 去重(FTS5 优先)
         seen: set = set()

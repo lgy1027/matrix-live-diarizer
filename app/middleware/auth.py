@@ -8,6 +8,7 @@
 401/403 返 JSON: {detail: "..."};跨源时带 CORS 头(否则浏览器拿不到响应,
 前端无法区分"未登录"与"网络错误",不能自动跳登录页)。
 """
+import asyncio
 import logging
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -128,7 +129,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # 改密后旧 token 立即失效: token 里记录的 pwd_iat 早于用户的
         # password_changed_at → 401。避免泄露的 token 在原 TTL 内继续可用。
         try:
-            user_row = auth_service.get_user(user_id)
+            user_row = await asyncio.to_thread(auth_service.get_user, user_id)
             if not user_row:
                 return _auth_error_response(request, 401, "用户不存在")
             if not user_row.get("is_active"):

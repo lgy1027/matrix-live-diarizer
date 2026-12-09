@@ -21,28 +21,37 @@
 
 两条路径合一，覆盖会议从现场到会后的全程：
 
-- 📤 **上传录音（会后高质量处理）**：解码 → ASR → 可选 pyannote 多人分离 → 声纹匹配已登记人物 → 入库 → 校正/纪要/导出。
-- ⚡ **实时字幕（会议进行中）**：浏览器录音 → VAD 切段 → ASR → 声纹识别已登记人物 → 边说边出，落段入库。
+- 📤 **上传录音（会后高质量处理）**：解码 → ASR → 多人分离（`pyannote` 优先，无 Token 自动回退 3D-Speaker 本机谱聚类）→ 声纹匹配已登记人物 → 入库 → 校正/纪要/导出。
+- ⚡ **实时字幕（会议进行中）**：浏览器录音 → VAD 切段 → 实时 ASR + 在线声纹聚类与人物提示 → 停止录音后自动触发后台离线精修与二次对齐。
+
+```mermaid
+flowchart LR
+  A["浏览器录音 / 音频上传"] --> B["VAD 切段 / 解码"]
+  B --> C["ASR 转写 (Qwen3 / FunASR / 外部 HTTP ASR)"]
+  B --> D["说话人分离 (pyannote / 3D-Speaker 本机谱聚类)"]
+  C & D --> E["轮次/词级对齐 + 声纹匹配 (S-Norm + 多引擎缓存)"]
+  E --> F["SQLite 落库 · 人工校正 · LLM/本地纪要 · 多格式导出"]
+```
 
 ## 核心能力
 
-- 🖥️ **本地优先**：默认全本机推理，下载模型后可在无网环境运行（LLM 关闭时）。
-- 👥 **多人说话人分离**：上传会议模式用 pyannote community-1 切出匿名说话人 turn。
-- 🧬 **声纹匹配**：把匿名 `Spk_01` 按严格阈值匹配到已登记人物，可随时人工纠正，**不是身份认证**。声样支持**上传文件或浏览器在线录音**注册。
-- 📝 **可校正纪要**：双击改文稿、批量重指说话人、合并/拆分说话人、生成/编辑摘要（LLM 或本地 TextRank 兜底）。
+- 🖥️ **本地优先**：默认全本机推理，下载模型后可在无网环境运行（LLM 与外部 ASR 关闭时）。
+- 👥 **免 Token 可用的多人分离**：优先使用 `pyannote community-1`，未配置 `HF_TOKEN` 时自动无缝切换为本机 **3D-Speaker 谱聚类 + 时序平滑**（`local-clustering`）；对无词级时间戳的模型自动按说话人轮次分段重转写。
+- 🧬 **声纹匹配与闭环**：支持多引擎向量独立缓存（切换声纹引擎后台自动补齐历史样本，无需重录）、S-Norm 跨设备校准，以及人工确认说话人后自动沉淀高质量会议片段。**可随时纠正，不构成身份认证**。声样支持**上传文件或浏览器在线录音**注册。
+- 📝 **可校正纪要**：自定义深色音轨播放器（点击文字段落精准跳转）、双击改文稿、批量重指/合并说话人、生成/编辑摘要（LLM 或本地 TextRank 兜底）。
 - 📤 **多格式导出**：Markdown / SRT / VTT / JSON。
-- 🔧 **可切换引擎**：ASR（Qwen3-ASR / SenseVoice / Paraformer）、声纹（CamPlus / ERes2Net / Wespeaker）运行时可切。
+- 🔧 **可切换引擎**：ASR（`Qwen3-ASR` / `SenseVoice` / `Paraformer` / `Paraformer Streaming` / **外部 OpenAI-compatible HTTP ASR**）、声纹（`CamPlus` / `ERes2NetV2` / `ResNet34`）运行时可切，支持在设置页直接配置并加密保存到本机数据库。
 
 ## 产品边界
 
-- 上传录音做会后高质量处理（多人分离 / 纪要 / 导出）；实时模式做会议进行中的近实时字幕。
+- 上传录音做会后高质量处理（多人分离 / 纪要 / 导出）；实时模式做会议进行中的近实时字幕，并在停止录音后自动入队后台精修。
 - "说话人分离"只产生匿名标签；声纹匹配可按严格规则自动显示已登记人物，但不构成身份认证，且可随时纠正。
-- 未配置 pyannote 时，会议仍可完成转写，但保持匿名并明确提示分离不可用。
-- 默认数据保存在本机且不启用 LLM。首次启动下载模型时会联网。
+- 未配置 `HF_TOKEN` 时，系统会自动使用本机 `3D-Speaker` 声纹模型做谱聚类分离；仅当声纹与分离引擎均禁用或不可用时才保持全匿名。
+- 默认数据保存在本机且不启用外部 LLM/ASR。首次启动下载模型时会联网。
 - macOS MPS 偶发死锁，加载超时（默认 90s）会自动回退 CPU；服务为单进程（`WORKERS=1`），请勿调高。
 - 不建议直接暴露到公网，也不承诺满足医疗、法律等受监管行业要求。
 
-> **关于项目名**：实时与上传是同一会议的两个入口，均为一等功能。多人说话人分离（diarization）在上传模式完成；实时模式靠声纹识别已登记说话人，不做多人分离。
+> **关于项目名**：实时与上传是同一会议的两个入口，均为一等功能。实时阶段先做低延迟在线聚类与人物提示，录音结束后自动触发完整音频的离线精修（`pyannote` 或本机聚类分离）。
 
 ## 界面预览
 
@@ -125,13 +134,13 @@ HF_TOKEN=
 LLM_ENABLED=false
 ```
 
-`ASR_ENGINE` 可选 `qwen3` / `sensevoice` / `paraformer` / `paraformer_streaming`；`SPEAKER_ENGINE` 可选 `campplus` / `eres2net` / `wespeaker`。其余项见 `.env.example`。启用 LLM（摘要/行动项/纪要）见 [LLM 配置指南](docs/LLM_SETUP.md)。
+`ASR_ENGINE` 可选 `qwen3` / `sensevoice` / `paraformer` / `paraformer_streaming` / `external`；`SPEAKER_ENGINE` 可选 `campplus` / `eres2net` / `wespeaker`。其余项见 `.env.example`。**外部 HTTP ASR 与 LLM 配置均支持直接在「设置」页面填写并加密保存至本机数据库**（详情见 [LLM 配置指南](docs/LLM_SETUP.md)）。
 
 **何时需要 `HF_TOKEN`**（其余情况留空即可）：
 
-- ✅ 要用上传会议的**多人说话人分离**（pyannote community-1，gated 模型）→ 需填，且需在 HF 页面接受条款。
+- ✅ 可选启用 `pyannote/speaker-diarization-community-1` 做会议多人分离（需在 HF 页面接受条款）；**留空则自动回退本机 3D-Speaker 谱聚类分离，无需 Token**。
 - ✅ 要启用**字级时间戳**（Qwen3-ForcedAligner）→ 建议填以避开 HF 限流。
-- ❌ 只用实时字幕 / 快速转写 / 本机声纹匹配 → **不需要**。
+- ❌ 默认本地转写 / 实时字幕 / 本机谱聚类分离 / 本机声纹匹配 → **不需要**。
 
 只有明确部署到局域网时才使用 `HOST=0.0.0.0` 和 `DEPLOYMENT_MODE=lan`，并同时设置强随机 `JWT_SECRET`、可信 `ALLOWED_ORIGINS`。跨机器访问还需要 HTTPS（见下文「跨机器访问」）。
 
@@ -169,7 +178,7 @@ macOS / Linux 也可以继续使用兼容入口 `bash scripts/gen_self_cert.sh`�
 
 - 会议音频：`data/media/`（上传录音原文件，按会议 id 命名）
 - 人物声样音频：`data/media/voices/<person_id>/`
-- 转写、人物、声纹向量、设置和 LLM API Key：`data/matrix.db`
+- 转写、人物、多引擎声纹向量缓存、设置和加密存储的外部 ASR / LLM API Key：`data/matrix.db`
 - 模型缓存：默认在项目根 `models/`（可由 `MODELS_DIR` 配置）
 - 可选公网 LLM：仅在用户显式允许时发送转写文本
 
