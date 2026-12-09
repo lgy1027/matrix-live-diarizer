@@ -361,3 +361,41 @@ def test_in_meeting_cohort_rescues_cross_device_speaker():
     )
     assert rejected.person_id is None
     assert rejected.status == "anonymous"
+
+
+def test_auto_enroll_respects_caps_and_guards(tmp_path, monkeypatch):
+    from app.config import config
+    from app.repositories.database import Database
+    from app.repositories.meetings import MeetingRepository
+    from app.repositories.people import PeopleRepository
+    from app.services.speaker_auto_enroll import (
+        AUTO_ENROLL_MAX_TOTAL,
+        auto_enroll_confirmed_speaker,
+    )
+
+    monkeypatch.setattr(config.storage, "media_dir", str(tmp_path / "media"))
+    db = Database(tmp_path / "cap.db")
+    pr, mr = PeopleRepository(db), MeetingRepository(db)
+    pid = pr.create("Carol")
+
+    assert auto_enroll_confirmed_speaker(mr, pr, object(), meeting_id="m", speaker_id="s", person_id=None) is None
+
+    class FakeEng:
+        model_id = "speaker:test:v1:dim=3:norm=l2"
+        embedding_dim = 3
+
+        def extract_feat(self, audio):
+            return np.array([1.0, 0.0, 0.0], dtype=np.float32), 4.0
+
+    for i in range(AUTO_ENROLL_MAX_TOTAL):
+        pr.add_sample(
+            pid,
+            audio_path=str(tmp_path / f"{i}.wav"),
+            duration_sec=4.0,
+            embedding=np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes(),
+            embedding_dim=3,
+            model_name="speaker:test:v1:dim=3:norm=l2",
+            quality_score=0.9,
+            effective_speech_sec=3.5,
+        )
+    assert auto_enroll_confirmed_speaker(mr, pr, FakeEng(), meeting_id="m", speaker_id="s", person_id=pid) is None

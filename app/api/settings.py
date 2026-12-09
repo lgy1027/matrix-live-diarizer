@@ -113,8 +113,10 @@ async def update_external_asr_settings(body: ExternalAsrSettingsRequest, request
     # Clear cached external_openai instance so next use/switch picks up new settings;
     # if external_openai is currently active, reload it immediately.
     manager = get_asr_manager()
-    manager._engines.pop("external_openai", None)
-    if manager.get_current_type() == "external_openai" and base_url:
+    cache = getattr(manager, "_engine_cache", None)
+    if isinstance(cache, dict):
+        cache.pop("external_openai", None)
+    if manager.current_type == "external_openai" and base_url:
         result = await asyncio.to_thread(manager.switch_engine, "external_openai")
         if result.get("success"):
             runtime = getattr(request.app.state, "runtime", None)

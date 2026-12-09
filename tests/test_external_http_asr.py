@@ -82,3 +82,41 @@ def test_external_http_asr_reads_settings_repo_override():
         assert cfg["config_source"] == "settings"
     finally:
         set_external_asr_settings_repo(None)
+
+
+def test_external_asr_settings_api_endpoints(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app as app_pkg
+    from app.repositories.settings import SettingsRepository
+
+    monkeypatch.setenv("STORAGE_DB_PATH", str(tmp_path / "ext_asr.db"))
+    monkeypatch.setenv("LLM_MOCK", "true")
+    monkeypatch.setenv("TEST_AUTH_BYPASS", "1")
+    application = app_pkg.create_app()
+    client = TestClient(application)
+
+    r_get = client.get("/v1/asr/external/settings")
+    assert r_get.status_code == 200
+
+    r_put = client.put(
+        "/v1/asr/external/settings",
+        json={
+            "base_url": "http://127.0.0.1:8081/v1",
+            "model": "whisper-large-v3",
+            "language": "zh",
+            "api_key": "sk-secret",
+            "allow_public": False,
+        },
+    )
+    assert r_put.status_code == 200
+    body = r_put.json()
+    assert body["base_url"] == "http://127.0.0.1:8081/v1"
+    assert body["has_api_key"] is True
+    assert SettingsRepository(application.state.db).get("asr.external.base_url") == "http://127.0.0.1:8081/v1"
+
+    r_clear = client.put(
+        "/v1/asr/external/settings",
+        json={"base_url": "", "clear_api_key": True},
+    )
+    assert r_clear.status_code == 200
+    assert r_clear.json()["has_api_key"] is False
