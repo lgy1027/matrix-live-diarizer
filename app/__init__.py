@@ -229,6 +229,12 @@ def create_app() -> FastAPI:
             app.mount("/assets", StaticFiles(directory=dist_assets), name="spa-assets")
             logger.info(f"🟢 Vue 静态资源已挂载: /assets → {dist_assets}")
 
+        dist_favicon = os.path.join(dist_dir, "favicon.svg")
+        if os.path.isfile(dist_favicon):
+            @app.get("/favicon.svg", include_in_schema=False)
+            async def spa_favicon() -> FileResponse:
+                return FileResponse(dist_favicon, media_type="image/svg+xml")
+
         @app.get("/", include_in_schema=False)
         async def spa_index() -> FileResponse:
             return FileResponse(dist_index)
