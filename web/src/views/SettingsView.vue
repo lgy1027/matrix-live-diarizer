@@ -514,16 +514,38 @@ function showLlmHelp() {
   })
 }
 
+const activeTab = ref<'audio' | 'hotwords' | 'llm' | 'integrations'>('audio')
+
 onMounted(load)
 </script>
 
 <template>
   <section class="set-wrap">
     <header class="set-head">
-      <h1 class="page-title"><EmText :text="t('view.settings.title')" /></h1>
-      <p class="page-sub">{{ t('view.settings.sub') || '声纹引擎 / 本地 LLM / 历史存储' }}</p>
+      <div>
+        <h1 class="page-title"><EmText :text="t('view.settings.title')" /></h1>
+        <p class="page-sub">{{ t('view.settings.sub') || '声纹引擎 / 本地 LLM / 历史存储' }}</p>
+      </div>
+      <nav class="set-tabs" role="tablist">
+        <button
+          v-for="tabItem in ([
+            { id: 'audio', label: t('settings.tab.audio') },
+            { id: 'hotwords', label: t('settings.tab.hotwords') },
+            { id: 'llm', label: t('settings.tab.llm') },
+            { id: 'integrations', label: t('settings.tab.integrations') },
+          ] as const)"
+          :key="tabItem.id"
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === tabItem.id"
+          :class="{ active: activeTab === tabItem.id }"
+          @click="activeTab = tabItem.id"
+        >
+          {{ tabItem.label }}
+        </button>
+      </nav>
     </header>
-    <div class="set-grid">
+    <div v-show="activeTab === 'audio'" class="set-grid">
 
     <!-- 场景化推荐预设 -->
     <div v-if="asrList.length && engineList.length" class="set-row preset-row">
@@ -678,8 +700,10 @@ onMounted(load)
         </div>
       </div>
     </div>
+    </div>
 
     <!-- LLM -->
+    <div v-show="activeTab === 'llm'" class="set-single">
     <div v-if="llm && llmSettings" class="set-row llm-row">
       <div class="l llm-head">
         <span class="llm-title"><span>{{ t('view.settings.llm') }}</span><em>LLM</em></span>
@@ -812,8 +836,10 @@ onMounted(load)
       </div>
       <div v-if="llm.error" class="llm-error">{{ llm.error }}</div>
     </div>
+    </div>
 
     <!-- Hotwords -->
+    <div v-show="activeTab === 'hotwords'" class="set-single">
     <div class="set-row">
       <div class="l"><EmText :text="t('settings.hotwords.title')" /></div>
       <div class="hint">{{ t('settings.hotwords.hint') }}</div>
@@ -838,8 +864,10 @@ onMounted(load)
         </button>
       </div>
     </div>
+    </div>
 
-    <!-- Webhook -->
+    <!-- Webhook & About -->
+    <div v-show="activeTab === 'integrations'" class="set-single">
     <div v-if="webhook" class="set-row">
       <div class="l"><EmText :text="t('settings.webhook.title')" /></div>
       <div class="hint">{{ t('settings.webhook.hint') }}</div>
@@ -922,7 +950,13 @@ onMounted(load)
 .model-dropdown li:hover,.model-dropdown li.active{background:var(--amber-soft);color:var(--amber)}
 .model-picker>button{white-space:nowrap;flex-shrink:0}
 .set-wrap { padding: 32px 48px 48px; }
-.set-head { padding-bottom: 24px; border-bottom: 1px solid var(--border); margin-bottom: 0; }
+.set-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 18px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+.set-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.set-tabs button { padding: 8px 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--ink-2); color: var(--text-2); font: 12px var(--mono); cursor: pointer; transition: border-color .15s, background .15s, color .15s; }
+.set-tabs button:hover { border-color: var(--amber); color: var(--text); }
+.set-tabs button.active { border-color: var(--amber); background: var(--amber-soft); color: var(--amber); }
+.set-single { display: grid; gap: 16px; max-width: 820px; }
+.set-single .set-row { background: var(--ink-2); border: 1px solid var(--border-soft); border-radius: 8px; padding: 22px 24px; }
 /* Page title styles are shared through components.css. */
 .set-grid {
   display: grid;
@@ -932,15 +966,12 @@ onMounted(load)
 }
 .set-grid .set-row { background: var(--ink-2); border: 1px solid var(--border-soft); border-radius: 8px; padding: 22px 24px; }
 .set-grid .set-row.asr-row { grid-column: 1; }
-.set-grid .set-row.engine-row { grid-column: 1; }
-.set-grid .set-row.llm-row { grid-column: 2; grid-row: 2; }
-.set-grid .set-row.about-row { grid-column: 2; grid-row: 3; }
+.set-grid .set-row.engine-row { grid-column: 2; }
 @media (max-width: 1080px) {
+  .set-wrap { padding: 24px 20px 40px; }
   .set-grid { grid-template-columns: 1fr; }
   .set-grid .set-row.asr-row,
-  .set-grid .set-row.engine-row,
-  .set-grid .set-row.llm-row,
-  .set-grid .set-row.about-row { grid-column: 1; grid-row: auto; }
+  .set-grid .set-row.engine-row { grid-column: 1; }
 }
 .set-row { padding: 22px 24px; background: var(--ink-2); }
 .set-row + .set-row { border-top: 1px solid var(--border-soft); }
