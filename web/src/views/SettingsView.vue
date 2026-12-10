@@ -891,6 +891,7 @@ onMounted(load)
       </div>
       <div class="d">{{ t('settings.hotwords.hint') }}</div>
       <div class="hw-engines">
+        <span class="hw-scope">Qwen3-ASR</span>
         <span class="hw-scope">Paraformer</span>
         <span class="hw-scope">External HTTP ASR</span>
         <span class="hw-scope">LLM Prompts</span>
