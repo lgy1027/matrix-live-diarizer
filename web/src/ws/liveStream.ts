@@ -8,7 +8,7 @@
 //     finalized meeting-time utterance | control event | system event
 //   close(4401) = 鉴权失败
 
-export type FinalUtterance = { speaker: string; text: string; time?: string; start: number; end: number; timebase: 'meeting'; is_final: true; speaker_state: 'unknown'|'provisional'|'final'; words?: { text: string; start: number; end: number }[]; score?: number; seq?: number }
+export type FinalUtterance = { speaker: string; text: string; time?: string; start: number; end: number; timebase: 'meeting'; is_final: true; speaker_state: 'unknown'|'provisional'|'final'; suggested_person_id?: string; person_name?: string; words?: { text: string; start: number; end: number }[]; score?: number; seq?: number }
 
 export type AsrMessage =
   | FinalUtterance

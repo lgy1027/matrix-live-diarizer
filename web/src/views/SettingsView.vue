@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getEngines, getExternalAsrSettings, getModels, saveExternalAsrSettings, switchAsrEngine, switchEngine, type AsrInfo, type EngineInfo, type ExternalAsrSettings, type ModelsInfo } from '../api/engines'
+import { getEngines, getExternalAsrSettings, getHotwordsSettings, getModels, getWebhookSettings, saveExternalAsrSettings, saveHotwordsSettings, saveWebhookSettings, switchAsrEngine, switchEngine, testWebhookSettings, type AsrInfo, type EngineInfo, type ExternalAsrSettings, type HotwordsSettings, type ModelsInfo, type WebhookSettings } from '../api/engines'
 import { fetchLlmModels, getLlmSettings, getLlmStatus, saveLlmSettings, testLlmConnection, getLlmPrompts, saveLlmPrompts, type LlmSettings, type LlmPrompts } from '../api/llm'
 type LlmResp = Awaited<ReturnType<typeof getLlmStatus>>
 import { useDialog } from '../composables/useDialog'
@@ -175,6 +175,19 @@ async function load() {
     externalAsr.value = null
   }
   try {
+    const hw = await getHotwordsSettings()
+    hotwordsText.value = hw.raw_text
+    hotwordsIncludePeople.value = hw.include_people
+    hotwordsEffectiveCount.value = hw.effective_words.length
+  } catch {
+    /* ignore */
+  }
+  try {
+    webhook.value = await getWebhookSettings()
+  } catch {
+    webhook.value = null
+  }
+  try {
     llm.value = await getLlmStatus()
     llmSettings.value = await getLlmSettings()
   } catch {
@@ -345,6 +358,83 @@ async function saveExternalAsrConfig(activate = false) {
     window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
   } finally {
     savingExternalAsr.value = false
+  }
+}
+
+const hotwordsText = ref('')
+const hotwordsIncludePeople = ref(true)
+const hotwordsEffectiveCount = ref(0)
+const savingHotwords = ref(false)
+
+async function saveHotwordsConfig() {
+  try {
+    savingHotwords.value = true
+    const saved: HotwordsSettings = await saveHotwordsSettings({
+      words: hotwordsText.value,
+      include_people: hotwordsIncludePeople.value,
+    })
+    hotwordsText.value = saved.raw_text
+    hotwordsIncludePeople.value = saved.include_people
+    hotwordsEffectiveCount.value = saved.effective_words.length
+    window.toast?.(t('settings.hotwords.saved'), 'ok')
+  } catch (e) {
+    window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
+  } finally {
+    savingHotwords.value = false
+  }
+}
+
+const webhook = ref<WebhookSettings | null>(null)
+const webhookSecret = ref('')
+const clearWebhookSecret = ref(false)
+const savingWebhook = ref(false)
+const testingWebhook = ref(false)
+
+async function saveWebhookConfig() {
+  if (!webhook.value || savingWebhook.value) return
+  try {
+    savingWebhook.value = true
+    webhook.value = await saveWebhookSettings({
+      enabled: webhook.value.enabled,
+      url: webhook.value.url,
+      allow_public: webhook.value.allow_public,
+      events: webhook.value.events,
+      secret: webhookSecret.value.trim() || undefined,
+      clear_secret: clearWebhookSecret.value,
+    })
+    webhookSecret.value = ''
+    clearWebhookSecret.value = false
+    window.toast?.(t('settings.webhook.saved'), 'ok')
+  } catch (e) {
+    window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
+  } finally {
+    savingWebhook.value = false
+  }
+}
+
+async function runWebhookTest() {
+  if (!webhook.value || testingWebhook.value) return
+  try {
+    testingWebhook.value = true
+    await saveWebhookSettings({
+      enabled: webhook.value.enabled,
+      url: webhook.value.url,
+      allow_public: webhook.value.allow_public,
+      events: webhook.value.events,
+      secret: webhookSecret.value.trim() || undefined,
+      clear_secret: clearWebhookSecret.value,
+    })
+    webhookSecret.value = ''
+    clearWebhookSecret.value = false
+    const res = await testWebhookSettings()
+    window.toast?.(
+      t('settings.webhook.testOk', { status: res.status_code ?? 200 }),
+      'ok',
+    )
+  } catch (e) {
+    window.toast?.(`${t('settings.webhook.testFail')}: ${e instanceof Error ? e.message : e}`, 'error')
+  } finally {
+    testingWebhook.value = false
   }
 }
 
@@ -723,6 +813,79 @@ onMounted(load)
       <div v-if="llm.error" class="llm-error">{{ llm.error }}</div>
     </div>
 
+    <!-- Hotwords -->
+    <div class="set-row">
+      <div class="l"><EmText :text="t('settings.hotwords.title')" /></div>
+      <div class="hint">{{ t('settings.hotwords.hint') }}</div>
+      <textarea
+        v-model="hotwordsText"
+        class="hotwords-input"
+        rows="4"
+        :placeholder="t('settings.hotwords.placeholder')"
+      />
+      <div class="llm-options" style="margin-top: 8px">
+        <label>
+          <input v-model="hotwordsIncludePeople" type="checkbox" />
+          <span>{{ t('settings.hotwords.includePeople') }}</span>
+        </label>
+        <span class="hotwords-count">
+          {{ t('settings.hotwords.effectiveCount', { count: hotwordsEffectiveCount }) }}
+        </span>
+      </div>
+      <div class="llm-options llm-actions">
+        <button class="btn primary sm" type="button" :disabled="savingHotwords" @click="saveHotwordsConfig">
+          {{ savingHotwords ? (t('settings.llm.saving') || '保存中…') : t('settings.hotwords.save') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Webhook -->
+    <div v-if="webhook" class="set-row">
+      <div class="l"><EmText :text="t('settings.webhook.title')" /></div>
+      <div class="hint">{{ t('settings.webhook.hint') }}</div>
+      <div class="llm-options" style="margin-top: 8px">
+        <label>
+          <input v-model="webhook.enabled" type="checkbox" />
+          <span>{{ t('settings.webhook.enabled') }}</span>
+        </label>
+        <label>
+          <input v-model="webhook.allow_public" type="checkbox" />
+          <span>{{ t('settings.webhook.allowPublic') }}</span>
+        </label>
+      </div>
+      <div class="llm-field" style="margin-top: 8px">
+        <span>URL</span>
+        <input v-model="webhook.url" type="url" placeholder="http://127.0.0.1:9000/webhook" />
+      </div>
+      <div class="llm-field" style="margin-top: 8px">
+        <span>{{ t('settings.webhook.secret') }}</span>
+        <input
+          v-model="webhookSecret"
+          type="password"
+          :placeholder="webhook.has_secret ? t('settings.llm.apiKeySet') : t('settings.webhook.secretPlaceholder')"
+        />
+      </div>
+      <div v-if="webhook.has_secret" class="llm-options" style="margin-top: 6px">
+        <label>
+          <input v-model="clearWebhookSecret" type="checkbox" />
+          <span>{{ t('settings.webhook.clearSecret') }}</span>
+        </label>
+      </div>
+      <div class="llm-options llm-actions">
+        <button class="btn primary sm" type="button" :disabled="savingWebhook" @click="saveWebhookConfig">
+          {{ savingWebhook ? (t('settings.llm.saving') || '保存中…') : t('settings.webhook.save') }}
+        </button>
+        <button
+          class="btn ghost sm"
+          type="button"
+          :disabled="!webhook.url.trim() || testingWebhook"
+          @click="runWebhookTest"
+        >
+          {{ testingWebhook ? t('settings.webhook.testing') : t('settings.webhook.test') }}
+        </button>
+      </div>
+    </div>
+
     <!-- About -->
     <div class="set-row about-row">
       <div class="l"><EmText :text="t('view.settings.about')" /></div>
@@ -743,6 +906,9 @@ onMounted(load)
 
 <style scoped>
 .advanced-engines{margin-top:10px}.advanced-engines>summary{cursor:pointer;padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);font:11px var(--mono);color:var(--text-2);user-select:none}.advanced-engines>summary:hover{border-color:var(--amber);color:var(--text)}.advanced-engines[open]>summary{margin-bottom:10px;border-color:var(--amber);color:var(--amber)}
+.hotwords-input{width:100%;margin-top:8px;padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);color:var(--text);font:12px/1.6 var(--mono);resize:vertical}
+.hotwords-input:focus{outline:none;border-color:var(--amber)}
+.hotwords-count{margin-left:auto;font:11px var(--mono);color:var(--text-3)}
 .preset-row{grid-column:1 / -1}.preset-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:8px}.preset-card{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--ink-3);text-align:left;cursor:pointer;transition:border-color .15s,background .15s}.preset-card:hover{border-color:var(--amber)}.preset-card.active{border-color:var(--amber);background:var(--amber-soft)}.preset-card b{font-size:13px;color:var(--text)}.preset-card small{font-size:11px;color:var(--text-3);line-height:1.45}@media(max-width:760px){.preset-cards{grid-template-columns:1fr}}
 .eng-row-head{grid-column:1 / -1;display:flex;align-items:center;gap:14px;width:100%}.eng-row-head .info{flex:1;min-width:0}.eng-row-right{display:flex;align-items:center;gap:8px}.ext-cfg-btn{padding:6px 12px;border:1px solid rgba(255,107,53,.55);border-radius:6px;background:var(--amber-soft);color:var(--amber);font:11px var(--mono);cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}.ext-cfg-btn:hover{border-color:var(--amber);background:rgba(255,107,53,.22)}.ext-asr-inline{grid-column:1 / -1;margin-top:4px;padding-top:12px;border-top:1px solid var(--border-soft);width:100%;cursor:default}
 .ext-asr-hint{margin:0 0 10px;font-size:12px;color:var(--text-3)}

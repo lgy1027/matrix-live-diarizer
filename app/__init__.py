@@ -323,6 +323,8 @@ def _init_engines(app: FastAPI):
     app.state.meeting_repo = meeting_repo
     app.state.job_repo = job_repo
     app.state.people_repo = people_repo
+    from app.services.hotwords import set_hotword_repos
+    set_hotword_repos(settings_repo, people_repo)
 
     # Authentication service.
     from app.services.auth import AuthService

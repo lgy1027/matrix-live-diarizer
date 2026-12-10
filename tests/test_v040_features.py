@@ -1,0 +1,243 @@
+"""Regression and feature tests for v0.4.0 capabilities."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+import app as app_pkg
+from app.repositories.database import Database
+from app.repositories.meetings import MeetingRepository
+from app.repositories.people import PeopleRepository
+from app.repositories.settings import SettingsRepository
+from app.services.llm_gateway import EndpointSecurityError, LLMConfig, LLMGateway
+from app.services.meeting_qa import ask_across_meetings
+from app.services.webhook import dispatch_webhook_event, get_webhook_config, save_webhook_config
+from engine.asr.external_http_engine import OpenAICompatibleASREngine
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_repos():
+    yield
+    from app.services.hotwords import set_hotword_repos
+    from engine.asr.external_http_engine import set_external_asr_settings_repo
+
+    set_hotword_repos(None, None)
+    set_external_asr_settings_repo(None)
+
+
+def _build_test_app(tmp_path: Path, monkeypatch):
+    import app as current_app_pkg
+    from app.config import config
+
+    for cfg in (config, getattr(current_app_pkg, "config", config)):
+        monkeypatch.setattr(cfg.deployment, "mode", "local")
+        monkeypatch.setattr(cfg.server, "host", "127.0.0.1")
+        monkeypatch.setattr(cfg.storage, "db_path", tmp_path / "v040.db")
+        monkeypatch.setattr(cfg.storage, "media_dir", tmp_path / "media")
+    monkeypatch.setenv("DEPLOYMENT_MODE", "local")
+    monkeypatch.setenv("TEST_AUTH_BYPASS", "1")
+    monkeypatch.setenv("STORAGE_DB_PATH", str(tmp_path / "v040.db"))
+    monkeypatch.setenv("STORAGE_AUDIO_DIR", str(tmp_path / "audio"))
+    monkeypatch.setenv("STORAGE_UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("LLM_MOCK", "true")
+    return current_app_pkg.create_app()
+
+
+def test_hotwords_parse_dedup_and_people_merge(tmp_path: Path):
+    from app.services.hotwords import (
+        get_hotwords_config,
+        parse_hotwords_text,
+        resolve_effective_hotwords,
+        save_hotwords_config,
+    )
+
+    db = Database(tmp_path / "hw.db")
+    settings_repo = SettingsRepository(db)
+    people_repo = PeopleRepository(db)
+    people_repo.create("Alice")
+    people_repo.create("Bob")
+
+    assert parse_hotwords_text("Matrix, Qwen3-ASR\nMatrix，声纹聚类") == [
+        "Matrix",
+        "Qwen3-ASR",
+        "声纹聚类",
+    ]
+    save_hotwords_config(
+        settings_repo,
+        words=["Matrix", "Alice", "Paraformer"],
+        include_people=True,
+    )
+    cfg = get_hotwords_config(settings_repo)
+    assert cfg["words"] == ["Matrix", "Alice", "Paraformer"]
+    assert cfg["include_people"] is True
+
+    effective = resolve_effective_hotwords(settings_repo, people_repo)
+    assert effective == ["Matrix", "Alice", "Paraformer", "Bob"]
+
+
+def test_hotwords_api_and_external_asr_prompt_injection(tmp_path: Path, monkeypatch):
+    from app.services.hotwords import set_hotword_repos
+
+    application = _build_test_app(tmp_path, monkeypatch)
+    client = TestClient(application)
+
+    application.state.people_repo.create("张三")
+    r_put = client.put(
+        "/v1/asr/hotwords",
+        json={"words": "Matrix\nQwen3-ASR", "include_people": True},
+    )
+    assert r_put.status_code == 200
+    body = r_put.json()
+    assert body["words"] == ["Matrix", "Qwen3-ASR"]
+    assert "张三" in body["effective_words"]
+
+    r_get = client.get("/v1/asr/hotwords")
+    assert r_get.status_code == 200
+    assert r_get.json()["effective_words"] == ["Matrix", "Qwen3-ASR", "张三"]
+
+    set_hotword_repos(None, None)
+
+
+async def test_external_asr_includes_hotwords_prompt(tmp_path: Path):
+    from app.services.hotwords import save_hotwords_config, set_hotword_repos
+
+    db = Database(tmp_path / "hw_asr.db")
+    settings_repo = SettingsRepository(db)
+    save_hotwords_config(settings_repo, words=["MatrixDiarizer", "Qwen3"], include_people=False)
+    set_hotword_repos(settings_repo, None)
+
+    captured_body = b""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_body
+        captured_body = request.content
+        return httpx.Response(200, json={"text": "ok", "language": "zh"})
+
+    try:
+        engine = OpenAICompatibleASREngine(
+            base_url="http://127.0.0.1:8080/v1",
+            transport=httpx.MockTransport(handler),
+        )
+        audio = np.ones(16000, dtype=np.float32) * 0.2
+        res = await engine.run_asr(audio)
+        assert res["text"] == "ok"
+        assert b"MatrixDiarizer, Qwen3" in captured_body
+    finally:
+        set_hotword_repos(None, None)
+
+
+async def test_cross_meeting_qa_extractive_and_api(tmp_path: Path, monkeypatch):
+    from app.services.hotwords import set_hotword_repos
+
+    application = _build_test_app(tmp_path, monkeypatch)
+    client = TestClient(application)
+    repo: MeetingRepository = application.state.meeting_repo
+
+    m1 = repo.create(title="Q4 架构评审", source="upload", status="ready")
+    repo.append_live_segment(
+        m1,
+        text="下周三前完成声纹多引擎缓存迁移。",
+        start_time=12.0,
+        end_time=18.0,
+        speaker_label="SPEAKER_00",
+    )
+    m2 = repo.create(title="前端体验讨论", source="live", status="ready")
+    repo.append_live_segment(
+        m2,
+        text="系统音频双轨采集需要处理共享结束事件。",
+        start_time=45.0,
+        end_time=52.0,
+        speaker_label="SPEAKER_01",
+    )
+
+    gateway = LLMGateway(LLMConfig(enabled=False))
+    res = await ask_across_meetings(repo, gateway, question="声纹缓存什么时候完成？")
+    assert res["source"] == "extractive"
+    assert len(res["citations"]) >= 1
+    assert res["citations"][0]["meeting_id"] == m1
+
+    r_api = client.post("/v1/meetings/ask", json={"question": "系统音频双轨采集"})
+    assert r_api.status_code == 200
+    data = r_api.json()
+    assert data["citations"]
+    assert data["citations"][0]["meeting_id"] == m2
+
+    set_hotword_repos(None, None)
+
+
+async def test_webhook_ssrf_signing_and_settings_api(tmp_path: Path, monkeypatch):
+    db = Database(tmp_path / "wh.db")
+    settings_repo = SettingsRepository(db)
+
+    with pytest.raises(EndpointSecurityError):
+        save_webhook_config(
+            settings_repo,
+            enabled=True,
+            url="https://example.com/hook",
+            allow_public=False,
+        )
+
+    saved = save_webhook_config(
+        settings_repo,
+        enabled=True,
+        url="http://127.0.0.1:9000/hook",
+        allow_public=False,
+        secret="my-secret",
+    )
+    assert saved["has_secret"] is True
+    assert get_webhook_config(settings_repo, mask_secret=True)["enabled"] is True
+
+    captured: dict[str, object] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["event"] = request.headers.get("x-matrix-event")
+        captured["sig"] = request.headers.get("x-matrix-signature")
+        captured["body"] = request.content
+        return httpx.Response(200, json={"ok": True})
+
+    result = await dispatch_webhook_event(
+        settings_repo,
+        "meeting.completed",
+        {"meeting_id": "m-1"},
+        transport=httpx.MockTransport(handler),
+    )
+    assert result == {"sent": True, "status_code": 200}
+    assert captured["event"] == "meeting.completed"
+    expected_sig = "sha256=" + hmac.new(
+        b"my-secret", captured["body"], hashlib.sha256
+    ).hexdigest()
+    assert captured["sig"] == expected_sig
+    parsed = json.loads(captured["body"])
+    assert parsed["event"] == "meeting.completed"
+    assert parsed["data"]["meeting_id"] == "m-1"
+
+    application = _build_test_app(tmp_path, monkeypatch)
+    client = TestClient(application)
+    r_put = client.put(
+        "/v1/settings/webhook",
+        json={
+            "enabled": True,
+            "url": "http://127.0.0.1:9123/webhook",
+            "allow_public": False,
+            "secret": "api-secret",
+        },
+    )
+    assert r_put.status_code == 200
+    assert r_put.json()["has_secret"] is True
+
+    r_get = client.get("/v1/settings/webhook")
+    assert r_get.status_code == 200
+    assert r_get.json()["url"] == "http://127.0.0.1:9123/webhook"
+
+    from app.services.hotwords import set_hotword_repos
+
+    set_hotword_repos(None, None)

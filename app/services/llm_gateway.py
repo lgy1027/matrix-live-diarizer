@@ -280,6 +280,15 @@ class LLMGateway:
         if not template:
             raise ValueError(f"未知操作: {op}")
         prompt = self._render_prompt(template, transcript, kwargs)
+        try:
+            from app.services.hotwords import format_hotwords_for_prompt, resolve_effective_hotwords
+
+            hotwords = resolve_effective_hotwords()
+            if hotwords:
+                hint = format_hotwords_for_prompt(hotwords[:60])
+                prompt = f"{prompt}\n\n[参考术语与人名拼写：{hint}]"
+        except Exception:
+            pass
         return await self._call_llm(prompt)
 
     @staticmethod

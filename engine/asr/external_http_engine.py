@@ -215,6 +215,14 @@ class OpenAICompatibleASREngine:
         }
         if self.language:
             form_data["language"] = self.language
+        try:
+            from app.services.hotwords import format_hotwords_for_prompt, resolve_effective_hotwords
+
+            hotwords = resolve_effective_hotwords()
+            if hotwords:
+                form_data["prompt"] = format_hotwords_for_prompt(hotwords[:50])
+        except Exception:
+            pass
 
         async with httpx.AsyncClient(
             timeout=self.timeout_sec,

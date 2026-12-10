@@ -132,3 +132,58 @@ export async function saveExternalAsrSettings(data: ExternalAsrSettingsPayload) 
     data,
   })
 }
+
+export interface HotwordsSettings {
+  words: string[]
+  raw_text: string
+  include_people: boolean
+  effective_words: string[]
+}
+
+export async function getHotwordsSettings() {
+  return call<HotwordsSettings>({ url: '/v1/asr/hotwords' })
+}
+
+export async function saveHotwordsSettings(data: { words: string[] | string; include_people: boolean }) {
+  return call<HotwordsSettings>({
+    url: '/v1/asr/hotwords',
+    method: 'PUT',
+    data,
+  })
+}
+
+export interface WebhookSettings {
+  enabled: boolean
+  url: string
+  allow_public: boolean
+  events: string[]
+  has_secret: boolean
+}
+
+export interface WebhookSettingsPayload {
+  enabled: boolean
+  url: string
+  allow_public: boolean
+  events: string[]
+  secret?: string | null
+  clear_secret?: boolean
+}
+
+export async function getWebhookSettings() {
+  return call<WebhookSettings>({ url: '/v1/settings/webhook' })
+}
+
+export async function saveWebhookSettings(data: WebhookSettingsPayload) {
+  return call<WebhookSettings>({
+    url: '/v1/settings/webhook',
+    method: 'PUT',
+    data,
+  })
+}
+
+export async function testWebhookSettings() {
+  return call<{ sent: boolean; status_code?: number }>({
+    url: '/v1/settings/webhook/test',
+    method: 'POST',
+  })
+}

@@ -527,6 +527,24 @@ class MeetingProcessor:
                     "progress": 100,
                 }
             )
+        db = getattr(self.meeting_repo, "db", None)
+        if db is not None:
+            try:
+                from app.repositories.settings import SettingsRepository
+                from app.services.webhook import dispatch_webhook_event
+
+                await dispatch_webhook_event(
+                    SettingsRepository(db),
+                    "meeting.completed",
+                    {
+                        "meeting_id": meeting_id,
+                        "job_id": job_id,
+                        "title": meeting.get("title"),
+                        "duration_sec": meeting.get("duration_sec"),
+                    },
+                )
+            except Exception:
+                logger.debug("[WEBHOOK] meeting.completed 推送失败", exc_info=True)
 
     async def _transcribe_chunks(
         self,

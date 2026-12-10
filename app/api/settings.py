@@ -124,3 +124,101 @@ async def update_external_asr_settings(body: ExternalAsrSettingsRequest, request
                 runtime.set_asr(manager.get_engine())
 
     return get_external_asr_settings(request)
+
+
+class HotwordsUpdateRequest(BaseModel):
+    """自定义热词与领域词表配置."""
+
+    words: list[str] | str = Field(default_factory=list)
+    include_people: bool = True
+
+
+@router.get("/v1/asr/hotwords")
+def get_hotwords_settings(request: Request):
+    """获取热词词表配置及当前生效的完整词表（含自动联动人物姓名）."""
+    from app.services.hotwords import get_hotwords_config, resolve_effective_hotwords
+
+    settings_repo = request.app.state.settings_repo
+    people_repo = getattr(request.app.state, "people_repo", None)
+    cfg = get_hotwords_config(settings_repo)
+    effective = resolve_effective_hotwords(settings_repo, people_repo)
+    return {
+        **cfg,
+        "effective_words": effective,
+    }
+
+
+@router.put("/v1/asr/hotwords")
+def update_hotwords_settings(body: HotwordsUpdateRequest, request: Request):
+    """保存自定义热词与人物姓名自动联动开关."""
+    from app.services.hotwords import resolve_effective_hotwords, save_hotwords_config
+
+    settings_repo = request.app.state.settings_repo
+    people_repo = getattr(request.app.state, "people_repo", None)
+    cfg = save_hotwords_config(
+        settings_repo,
+        words=body.words,
+        include_people=body.include_people,
+    )
+    return {
+        **cfg,
+        "effective_words": resolve_effective_hotwords(settings_repo, people_repo),
+    }
+
+
+class WebhookUpdateRequest(BaseModel):
+    """Webhook 通知配置."""
+
+    enabled: bool = False
+    url: str = ""
+    allow_public: bool = False
+    events: list[str] = Field(default_factory=lambda: ["meeting.completed", "note.generated"])
+    secret: Optional[str] = None
+    clear_secret: bool = False
+
+
+@router.get("/v1/settings/webhook")
+def get_webhook_settings(request: Request):
+    """获取 Webhook 通知配置（密钥脱敏）."""
+    from app.services.webhook import get_webhook_config
+
+    return get_webhook_config(request.app.state.settings_repo, mask_secret=True)
+
+
+@router.put("/v1/settings/webhook")
+def update_webhook_settings(body: WebhookUpdateRequest, request: Request):
+    """保存 Webhook 通知配置."""
+    from app.services.llm_gateway import EndpointSecurityError
+    from app.services.webhook import save_webhook_config
+
+    try:
+        return save_webhook_config(
+            request.app.state.settings_repo,
+            enabled=body.enabled,
+            url=body.url,
+            allow_public=body.allow_public,
+            events=body.events,
+            secret=body.secret,
+            clear_secret=body.clear_secret,
+        )
+    except (EndpointSecurityError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/v1/settings/webhook/test")
+async def test_webhook_settings(request: Request):
+    """发送一条测试事件到已保存的 Webhook 地址."""
+    from app.services.llm_gateway import EndpointSecurityError
+    from app.services.webhook import dispatch_webhook_event
+
+    try:
+        return await dispatch_webhook_event(
+            request.app.state.settings_repo,
+            "webhook.test",
+            {"message": "Matrix Live Diarizer webhook test"},
+            force=True,
+        )
+    except (EndpointSecurityError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Webhook 请求失败: {exc}") from exc
