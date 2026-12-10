@@ -338,12 +338,18 @@ class ASREngine:
         try:
             # 字级时间戳需要 forced aligner 初始化(已在 _load_with_fallback 完成)
             want_words = bool(self.config.asr_word_timestamps and self.asr_model.forced_aligner)
+            context = ""
+            try:
+                from app.services.hotwords import format_hotwords_for_prompt, resolve_effective_hotwords
+
+                hotwords = resolve_effective_hotwords()
+                if hotwords:
+                    context = format_hotwords_for_prompt(hotwords[:30])
+            except Exception:
+                logger.debug("[ASR] 读取热词配置失败，跳过 Qwen3 context 注入", exc_info=True)
             res = await loop.run_in_executor(
                 None,
-                lambda: self.asr_model.transcribe(
-                    audio=(audio_data, 16000),
-                    return_time_stamps=want_words,
-                )
+                lambda: self._run_qwen3_transcribe(audio_data, want_words, context),
             )
 
             if not res:
@@ -362,6 +368,22 @@ class ASREngine:
         except Exception as e:
             logger.error(f"[ASR] 推理异常: {e}")
             return empty_asr_result()
+
+    def _run_qwen3_transcribe(self, audio_data: np.ndarray, want_words: bool, context: str):
+        """Invoke Qwen3-ASR with optional hotword context and safe legacy fallback."""
+        if context:
+            try:
+                return self.asr_model.transcribe(
+                    audio=(audio_data, 16000),
+                    context=context,
+                    return_time_stamps=want_words,
+                )
+            except TypeError:
+                pass
+        return self.asr_model.transcribe(
+            audio=(audio_data, 16000),
+            return_time_stamps=want_words,
+        )
 
     def _prepare_and_check(self, audio_data, use_preprocessing):
         """同步执行质量评估 + 预处理 + VAD 静音检测。

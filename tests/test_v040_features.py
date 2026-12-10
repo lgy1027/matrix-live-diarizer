@@ -238,6 +238,45 @@ async def test_webhook_ssrf_signing_and_settings_api(tmp_path: Path, monkeypatch
     assert r_get.status_code == 200
     assert r_get.json()["url"] == "http://127.0.0.1:9123/webhook"
 
-    from app.services.hotwords import set_hotword_repos
 
-    set_hotword_repos(None, None)
+async def test_qwen3_asr_injects_hotwords_context_with_cap_and_fallback(tmp_path: Path):
+    from app.services.hotwords import save_hotwords_config, set_hotword_repos
+    from engine.asr_engine import ASREngine
+
+    db = Database(tmp_path / "hw_qwen3.db")
+    settings_repo = SettingsRepository(db)
+    words = [f"Term{i}" for i in range(40)]
+    save_hotwords_config(settings_repo, words=words, include_people=False)
+    set_hotword_repos(settings_repo, None)
+
+    calls: list[dict] = []
+
+    class FakeQwenModel:
+        forced_aligner = None
+
+        def transcribe(self, **kwargs):
+            calls.append(kwargs)
+            return [SimpleNamespace(text="hello Term0", time_stamps=None)]
+
+    engine = ASREngine.__new__(ASREngine)
+    engine.asr_model = FakeQwenModel()
+    engine.config = SimpleNamespace(asr_word_timestamps=False)
+    engine._prepare_and_check = lambda audio, _prep: audio
+
+    res = await engine.run_asr(np.ones(16000, dtype=np.float32) * 0.1)
+    assert res["text"] == "hello Term0"
+    assert len(calls) == 1
+    ctx = calls[0]["context"]
+    assert "Term0" in ctx
+    assert "Term29" in ctx
+    assert "Term30" not in ctx
+
+    class LegacyQwenModel:
+        forced_aligner = None
+
+        def transcribe(self, audio, return_time_stamps=False):
+            return [SimpleNamespace(text="legacy ok", time_stamps=None)]
+
+    engine.asr_model = LegacyQwenModel()
+    res_legacy = await engine.run_asr(np.ones(16000, dtype=np.float32) * 0.1)
+    assert res_legacy["text"] == "legacy ok"
