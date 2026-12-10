@@ -176,9 +176,10 @@ async function load() {
   }
   try {
     const hw = await getHotwordsSettings()
+    hotwordsList.value = hw.words
     hotwordsText.value = hw.raw_text
     hotwordsIncludePeople.value = hw.include_people
-    hotwordsEffectiveCount.value = hw.effective_words.length
+    hotwordsEffective.value = hw.effective_words
   } catch {
     /* ignore */
   }
@@ -361,21 +362,62 @@ async function saveExternalAsrConfig(activate = false) {
   }
 }
 
+const hotwordsList = ref<string[]>([])
 const hotwordsText = ref('')
 const hotwordsIncludePeople = ref(true)
-const hotwordsEffectiveCount = ref(0)
+const hotwordsEffective = ref<string[]>([])
+const hotwordDraft = ref('')
+const hotwordsBulkMode = ref(false)
 const savingHotwords = ref(false)
+
+const peopleHotwords = computed(() => {
+  if (!hotwordsIncludePeople.value) return []
+  const custom = new Set(hotwordsList.value)
+  return hotwordsEffective.value.filter((w) => !custom.has(w))
+})
+
+function addHotwordDraft() {
+  const raw = hotwordDraft.value.trim()
+  if (!raw) return
+  const parts = raw.split(/[\r\n,，;；]+/).map((s) => s.trim()).filter(Boolean)
+  const next = [...hotwordsList.value]
+  for (const p of parts) {
+    if (!next.includes(p)) next.push(p)
+  }
+  hotwordsList.value = next
+  hotwordsText.value = next.join('\n')
+  hotwordDraft.value = ''
+}
+
+function removeHotword(word: string) {
+  hotwordsList.value = hotwordsList.value.filter((w) => w !== word)
+  hotwordsText.value = hotwordsList.value.join('\n')
+}
+
+function toggleWebhookEvent(ev: string) {
+  if (!webhook.value) return
+  const set = new Set(webhook.value.events)
+  if (set.has(ev)) {
+    if (set.size <= 1) return
+    set.delete(ev)
+  } else {
+    set.add(ev)
+  }
+  webhook.value.events = [...set]
+}
 
 async function saveHotwordsConfig() {
   try {
     savingHotwords.value = true
+    const payload = hotwordsBulkMode.value ? hotwordsText.value : hotwordsList.value
     const saved: HotwordsSettings = await saveHotwordsSettings({
-      words: hotwordsText.value,
+      words: payload,
       include_people: hotwordsIncludePeople.value,
     })
+    hotwordsList.value = saved.words
     hotwordsText.value = saved.raw_text
     hotwordsIncludePeople.value = saved.include_people
-    hotwordsEffectiveCount.value = saved.effective_words.length
+    hotwordsEffective.value = saved.effective_words
     window.toast?.(t('settings.hotwords.saved'), 'ok')
   } catch (e) {
     window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
@@ -841,22 +883,58 @@ onMounted(load)
     <!-- Hotwords -->
     <div v-show="activeTab === 'hotwords'" class="set-single">
     <div class="set-row">
-      <div class="l"><EmText :text="t('settings.hotwords.title')" /></div>
-      <div class="hint">{{ t('settings.hotwords.hint') }}</div>
+      <div class="l llm-head">
+        <span><EmText :text="t('settings.hotwords.title')" /></span>
+        <button type="button" class="btn ghost sm" @click="hotwordsBulkMode = !hotwordsBulkMode">
+          {{ hotwordsBulkMode ? t('settings.hotwords.chipMode') : t('settings.hotwords.bulkMode') }}
+        </button>
+      </div>
+      <div class="d">{{ t('settings.hotwords.hint') }}</div>
+      <div class="hw-engines">
+        <span class="hw-scope">Paraformer</span>
+        <span class="hw-scope">External HTTP ASR</span>
+        <span class="hw-scope">LLM Prompts</span>
+      </div>
+      <template v-if="!hotwordsBulkMode">
+        <div class="hw-add-row">
+          <input
+            v-model="hotwordDraft"
+            :placeholder="t('settings.hotwords.addPlaceholder')"
+            @keydown.enter.prevent="addHotwordDraft"
+          />
+          <button type="button" class="btn ghost sm" :disabled="!hotwordDraft.trim()" @click="addHotwordDraft">
+            + {{ t('settings.hotwords.addBtn') }}
+          </button>
+        </div>
+        <div v-if="hotwordsList.length" class="hw-chips">
+          <span v-for="w in hotwordsList" :key="w" class="hw-chip">
+            <span>{{ w }}</span>
+            <button type="button" :aria-label="w" @click="removeHotword(w)">×</button>
+          </span>
+        </div>
+        <div v-else class="hw-empty">{{ t('settings.hotwords.empty') }}</div>
+      </template>
       <textarea
+        v-else
         v-model="hotwordsText"
         class="hotwords-input"
-        rows="4"
+        rows="5"
         :placeholder="t('settings.hotwords.placeholder')"
       />
-      <div class="llm-options" style="margin-top: 8px">
+      <div class="llm-options" style="margin-top: 12px">
         <label>
           <input v-model="hotwordsIncludePeople" type="checkbox" />
           <span>{{ t('settings.hotwords.includePeople') }}</span>
         </label>
         <span class="hotwords-count">
-          {{ t('settings.hotwords.effectiveCount', { count: hotwordsEffectiveCount }) }}
+          {{ t('settings.hotwords.effectiveCount', { count: hotwordsEffective.length }) }}
         </span>
+      </div>
+      <div v-if="peopleHotwords.length" class="hw-people-box">
+        <small>{{ t('settings.hotwords.peoplePreview') }}</small>
+        <div class="hw-chips">
+          <span v-for="pw in peopleHotwords" :key="pw" class="hw-chip auto">{{ pw }}</span>
+        </div>
       </div>
       <div class="llm-options llm-actions">
         <button class="btn primary sm" type="button" :disabled="savingHotwords" @click="saveHotwordsConfig">
@@ -866,35 +944,72 @@ onMounted(load)
     </div>
     </div>
 
-    <!-- Webhook & About -->
+    <!-- Webhook -->
     <div v-show="activeTab === 'integrations'" class="set-single">
     <div v-if="webhook" class="set-row">
-      <div class="l"><EmText :text="t('settings.webhook.title')" /></div>
-      <div class="hint">{{ t('settings.webhook.hint') }}</div>
-      <div class="llm-options" style="margin-top: 8px">
-        <label>
-          <input v-model="webhook.enabled" type="checkbox" />
-          <span>{{ t('settings.webhook.enabled') }}</span>
+      <div class="l llm-head">
+        <span><EmText :text="t('settings.webhook.title')" /></span>
+        <span class="wh-proto">JSON POST · HMAC-SHA256</span>
+      </div>
+      <div class="d">{{ t('settings.webhook.hint') }}</div>
+      <div class="llm-mode">
+        <button
+          type="button"
+          :class="{ active: !webhook.enabled }"
+          @click="webhook.enabled = false"
+        >
+          {{ t('settings.llm.off') || '关闭' }}
+        </button>
+        <button
+          type="button"
+          :class="{ active: webhook.enabled }"
+          @click="webhook.enabled = true"
+        >
+          {{ t('settings.webhook.enabled') }}
+        </button>
+      </div>
+      <div class="llm-form">
+        <label class="full">
+          <span>URL</span>
+          <input v-model="webhook.url" type="url" placeholder="http://127.0.0.1:9000/webhook" />
         </label>
+        <label class="full">
+          <span>{{ t('settings.webhook.secret') }}</span>
+          <input
+            v-model="webhookSecret"
+            type="password"
+            autocomplete="off"
+            :placeholder="webhook.has_secret ? t('settings.llm.apiKeySetPlaceholder') : t('settings.webhook.secretPlaceholder')"
+          />
+        </label>
+      </div>
+      <div class="wh-events">
+        <span class="wh-events-label">{{ t('settings.webhook.eventsLabel') }}</span>
+        <div class="llm-options">
+          <label>
+            <input
+              type="checkbox"
+              :checked="webhook.events.includes('meeting.completed')"
+              @change="toggleWebhookEvent('meeting.completed')"
+            />
+            <span>{{ t('settings.webhook.eventMeeting') }}</span>
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              :checked="webhook.events.includes('note.generated')"
+              @change="toggleWebhookEvent('note.generated')"
+            />
+            <span>{{ t('settings.webhook.eventNote') }}</span>
+          </label>
+        </div>
+      </div>
+      <div class="llm-options llm-toggles">
         <label>
           <input v-model="webhook.allow_public" type="checkbox" />
           <span>{{ t('settings.webhook.allowPublic') }}</span>
         </label>
-      </div>
-      <div class="llm-field" style="margin-top: 8px">
-        <span>URL</span>
-        <input v-model="webhook.url" type="url" placeholder="http://127.0.0.1:9000/webhook" />
-      </div>
-      <div class="llm-field" style="margin-top: 8px">
-        <span>{{ t('settings.webhook.secret') }}</span>
-        <input
-          v-model="webhookSecret"
-          type="password"
-          :placeholder="webhook.has_secret ? t('settings.llm.apiKeySet') : t('settings.webhook.secretPlaceholder')"
-        />
-      </div>
-      <div v-if="webhook.has_secret" class="llm-options" style="margin-top: 6px">
-        <label>
+        <label v-if="webhook.has_secret">
           <input v-model="clearWebhookSecret" type="checkbox" />
           <span>{{ t('settings.webhook.clearSecret') }}</span>
         </label>
@@ -913,14 +1028,6 @@ onMounted(load)
         </button>
       </div>
     </div>
-
-    <!-- About -->
-    <div class="set-row about-row">
-      <div class="l"><EmText :text="t('view.settings.about')" /></div>
-      <div class="about">
-        <span>{{ t('settings.about.text') }}</span>
-      </div>
-    </div>
     </div>
     <PromptEditorDialog
       v-if="showPrompts && llmPrompts"
@@ -934,9 +1041,24 @@ onMounted(load)
 
 <style scoped>
 .advanced-engines{margin-top:10px}.advanced-engines>summary{cursor:pointer;padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);font:11px var(--mono);color:var(--text-2);user-select:none}.advanced-engines>summary:hover{border-color:var(--amber);color:var(--text)}.advanced-engines[open]>summary{margin-bottom:10px;border-color:var(--amber);color:var(--amber)}
-.hotwords-input{width:100%;margin-top:8px;padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);color:var(--text);font:12px/1.6 var(--mono);resize:vertical}
+.hotwords-input{width:100%;margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);color:var(--text);font:12px/1.6 var(--mono);resize:vertical}
 .hotwords-input:focus{outline:none;border-color:var(--amber)}
 .hotwords-count{margin-left:auto;font:11px var(--mono);color:var(--text-3)}
+.hw-engines{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.hw-scope{padding:3px 8px;border-radius:999px;background:var(--ink-3);border:1px solid var(--border-soft);font:10px var(--mono);color:var(--text-3)}
+.hw-add-row{display:flex;gap:8px;margin-top:12px}
+.hw-add-row input{flex:1;padding:8px 12px;border:1px solid var(--border);border-radius:7px;background:var(--ink-3);color:var(--text);font:12px var(--mono)}
+.hw-add-row input:focus{outline:none;border-color:var(--amber)}
+.hw-chips{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+.hw-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:var(--amber-soft);border:1px solid rgba(255,107,53,.35);color:var(--text);font:12px var(--mono)}
+.hw-chip button{color:var(--amber);font-size:14px;line-height:1;cursor:pointer}
+.hw-chip.auto{background:rgba(78,205,196,.09);border-color:rgba(78,205,196,.3);color:var(--teal)}
+.hw-empty{margin-top:10px;padding:14px;border:1px dashed var(--border);border-radius:7px;color:var(--text-3);font:11px var(--mono);text-align:center}
+.hw-people-box{margin-top:12px;padding-top:10px;border-top:1px solid var(--border-soft)}
+.hw-people-box small{display:block;font:10px var(--mono);color:var(--text-3)}
+.wh-proto{font:10px var(--mono);color:var(--text-3);padding:3px 8px;border-radius:999px;background:var(--ink-3);border:1px solid var(--border-soft)}
+.wh-events{margin-top:12px;padding-top:10px;border-top:1px solid var(--border-soft)}
+.wh-events-label{display:block;font:11px var(--mono);color:var(--text-3);margin-bottom:6px}
 .preset-row{grid-column:1 / -1}.preset-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:8px}.preset-card{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--ink-3);text-align:left;cursor:pointer;transition:border-color .15s,background .15s}.preset-card:hover{border-color:var(--amber)}.preset-card.active{border-color:var(--amber);background:var(--amber-soft)}.preset-card b{font-size:13px;color:var(--text)}.preset-card small{font-size:11px;color:var(--text-3);line-height:1.45}@media(max-width:760px){.preset-cards{grid-template-columns:1fr}}
 .eng-row-head{grid-column:1 / -1;display:flex;align-items:center;gap:14px;width:100%}.eng-row-head .info{flex:1;min-width:0}.eng-row-right{display:flex;align-items:center;gap:8px}.ext-cfg-btn{padding:6px 12px;border:1px solid rgba(255,107,53,.55);border-radius:6px;background:var(--amber-soft);color:var(--amber);font:11px var(--mono);cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s}.ext-cfg-btn:hover{border-color:var(--amber);background:rgba(255,107,53,.22)}.ext-asr-inline{grid-column:1 / -1;margin-top:4px;padding-top:12px;border-top:1px solid var(--border-soft);width:100%;cursor:default}
 .ext-asr-hint{margin:0 0 10px;font-size:12px;color:var(--text-3)}
