@@ -183,6 +183,28 @@ def search_meetings(
     return {"query": q, "total": len(hits), "hits": hits}
 
 
+class MeetingAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=500)
+    meeting_ids: list[str] | None = None
+    limit: int = Field(default=8, ge=1, le=20)
+
+
+@router.post("/ask")
+async def ask_meetings(body: MeetingAskRequest, request: Request):
+    """跨会议检索与问答（无 LLM 时自动降级为本地摘录汇总）."""
+    from app.api.llm import _get_gateway
+    from app.services.meeting_qa import ask_across_meetings
+
+    gateway = await asyncio.to_thread(_get_gateway, request)
+    return await ask_across_meetings(
+        request.app.state.meeting_repo,
+        gateway,
+        question=body.question,
+        meeting_ids=body.meeting_ids,
+        limit=body.limit,
+    )
+
+
 @router.get("/{meeting_id}")
 def get_meeting(meeting_id: str, request: Request):
     detail = request.app.state.meeting_repo.detail(meeting_id)
@@ -350,6 +372,25 @@ async def generate_meeting_note(
         content,
         source,
     )
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    if settings_repo is not None:
+        from app.services.webhook import dispatch_webhook_event
+
+        async def _notify_note() -> None:
+            try:
+                await dispatch_webhook_event(
+                    settings_repo,
+                    "note.generated",
+                    {
+                        "meeting_id": meeting_id,
+                        "note_type": note_type,
+                        "source": source,
+                    },
+                )
+            except Exception:
+                pass
+
+        asyncio.create_task(_notify_note())
     return note
 
 

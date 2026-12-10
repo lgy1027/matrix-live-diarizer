@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows semantic versioning after its first stable release.
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- Dual-track browser audio capture modes (`mic`, `mic+system`, `system`) with mix gain control and system-share end detection.
+- Custom hotwords and domain vocabulary (`GET/PUT /v1/asr/hotwords`) with automatic people-name inclusion and injection into Paraformer, External HTTP ASR, and LLM summary prompts.
+- Live speaker pre-labeling in `/live` mapping high-confidence `auto_matched` person hints directly to speaker labels.
+- Cross-meeting retrieval and grounded Q&A (`POST /v1/meetings/ask`) with timestamped citations and local extractive fallback.
+- Speaker filter chips, speaker merge selector, and `?t=` timestamp seeking in `MeetingDetailView`.
+- SSRF-safe signed webhook notifications (`GET/PUT /v1/settings/webhook`, `POST /v1/settings/webhook/test`) for `meeting.completed` and `note.generated`.
+- GHCR Docker publish workflow and feature request issue template.
+
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- Local 3D-Speaker spectral clustering diarization (`local-clustering`) with temporal smoothing and `< 0.9s` micro-turn absorption as a token-free alternative to `pyannote`.
+- Turn-based re-transcription for ASR engines without word timestamps, plus mixed-cluster speaker splitting and in-meeting cohort normalization.
+- Multi-engine voice sample embedding cache (`voice_sample_embeddings`) with automatic background re-embedding on speaker engine switches.
+- External OpenAI-compatible HTTP ASR configuration and encrypted secret storage in SQLite.
+- Custom `AudioPlayer` with HTTP Range seeking and in-memory PCM preview in `PeopleView`.
+
 ## [0.2.0-beta] - 2026-08-03
 
 ### Added

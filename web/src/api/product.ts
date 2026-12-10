@@ -45,6 +45,10 @@ export const updateMeeting = (id:string,title:string) => call<Meeting>({method:'
 export const deleteMeeting = (id:string) => call({method:'DELETE',url:`/v1/meetings/${id}`})
 export const reprocessMeeting = (id:string) => call<{meeting_id:string;job_id:string;status:string}>({method:'POST',url:`/v1/meetings/${id}/reprocess`})
 export const searchMeetings = (q:string) => call<{hits:Array<{segment_id:number;meeting_id:string;meeting_title:string;text:string;start_time:number;jump_url:string}>}>({url:'/v1/meetings/search',params:{q}})
+export interface MeetingCitation { meeting_id:string; meeting_title:string; segment_id:number; start_time:number; speaker_name:string; text:string }
+export interface MeetingAskResponse { question:string; answer:string; source:'llm'|'extractive'; citations:MeetingCitation[] }
+export const askMeetings = (question:string, meetingIds?:string[]) => call<MeetingAskResponse>({method:'POST',url:'/v1/meetings/ask',data:{question,meeting_ids:meetingIds}})
+export const mergeMeetingSpeakers = (meetingId:string, targetSpeakerId:string, sourceSpeakerIds:string[]) => call<{target_speaker_id:string;merged_source_ids:string[];segments_updated:number}>({method:'POST',url:`/v1/meetings/${meetingId}/speakers/merge`,data:{target_speaker_id:targetSpeakerId,source_speaker_ids:sourceSpeakerIds}})
 export const listJobs = () => call<{items:Job[]}>({url:'/v1/jobs'})
 export const cancelJob = (id:string) => call({method:'POST',url:`/v1/jobs/${id}/cancel`})
 export const retryJob = (id:string) => call({method:'POST',url:`/v1/jobs/${id}/retry`})

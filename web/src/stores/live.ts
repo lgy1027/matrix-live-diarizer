@@ -4,7 +4,7 @@ import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { LiveWs, type AsrMessage, type FinalUtterance, type WsState } from '../ws/liveStream'
 import { useAuthStore } from './auth'
-import { startMic, floatToInt16, rms, resampleTo16k, type MicHandle } from '../utils/audio'
+import { startMic, floatToInt16, rms, resampleTo16k, type AudioCaptureMode, type MicHandle } from '../utils/audio'
 import { i18n } from '../i18n'
 
 export interface LiveSegment {
@@ -23,6 +23,7 @@ export interface LiveSegment {
   timebase?: 'meeting'
   isFinal?: boolean
   speakerState?: 'unknown' | 'provisional' | 'final'
+  suggestedPersonName?: string
 }
 
 export const useLiveStore = defineStore('live', () => {
@@ -44,6 +45,7 @@ export const useLiveStore = defineStore('live', () => {
   // 友好名:Spk_xxx → Speaker N (N 按会话内首次出现的顺序)
   // 同会话内稳定:同一个 Spk_xxx 始终映射到同一个 N
   const sessionSpeakers = ref<Map<string, number>>(new Map())
+  const sessionPersonNames = ref<Map<string, string>>(new Map())
 
   const segCount = computed(() => segments.value.length)
   const spkCount = computed(() => speakers.value.size)
@@ -141,6 +143,11 @@ export const useLiveStore = defineStore('live', () => {
     if ('text' in m && 'speaker' in m && m.speaker !== 'SYSTEM') {
       const asr = m as FinalUtterance
       registerSpeaker(asr.speaker)
+      // 在线声纹预标定：高置信度自动匹配直接映射显示人名
+      if (asr.person_name && asr.speaker_state === 'final') {
+        sessionPersonNames.value.set(asr.speaker, asr.person_name)
+        sessionPersonNames.value = new Map(sessionPersonNames.value)
+      }
       // 如果有匹配 seq 的占位段,用 ASR 结果替换它(而不是创建新段)
       const placeholder = segments.value.find(s => s.status === 'transcribing' && s.seq === asr.seq)
       if (placeholder) {
@@ -156,6 +163,9 @@ export const useLiveStore = defineStore('live', () => {
         placeholder.timebase = asr.timebase
         placeholder.isFinal = asr.is_final
         placeholder.speakerState = asr.speaker_state
+        if (asr.person_name && asr.speaker_state !== 'final') {
+          placeholder.suggestedPersonName = asr.person_name
+        }
         if (typeof asr.score === 'number') placeholder.score = asr.score
         startTypewriter(placeholder, asr.text, 0)
         return
@@ -177,6 +187,9 @@ export const useLiveStore = defineStore('live', () => {
         last.timebase = asr.timebase
         last.isFinal = asr.is_final
         last.speakerState = asr.speaker_state
+        if (asr.person_name && asr.speaker_state !== 'final') {
+          last.suggestedPersonName = asr.person_name
+        }
         if (typeof asr.score === 'number') last.score = asr.score
         if (last.typewriterId) {
           clearTimeout(last.typewriterId)
@@ -198,6 +211,7 @@ export const useLiveStore = defineStore('live', () => {
           timebase: asr.timebase,
           isFinal: asr.is_final,
           speakerState: asr.speaker_state,
+          suggestedPersonName: asr.person_name && asr.speaker_state !== 'final' ? asr.person_name : undefined,
         }
         segments.value.push(target)
       }
@@ -249,6 +263,8 @@ export const useLiveStore = defineStore('live', () => {
     // override 优先(用户手动改的名字)
     const overridden = speakerOverride.value.get(seg.id)
     if (overridden) return overridden
+    const autoName = sessionPersonNames.value.get(seg.speaker)
+    if (autoName) return autoName
 
     if (!seg.speaker) return i18n.global.t('speaker.unknown')
     if (seg.speaker === 'SYSTEM') return 'SYSTEM'
@@ -272,7 +288,10 @@ export const useLiveStore = defineStore('live', () => {
     return b.slice(i)
   }
 
-  async function startRec(initialTitle?: string, opts?: { includeSystemAudio?: boolean }) {
+  async function startRec(
+    initialTitle?: string,
+    opts?: { includeSystemAudio?: boolean; mode?: AudioCaptureMode },
+  ) {
     if (rec.value) return
     sessionTitle.value = initialTitle?.trim() || null
     sessionId.value = null
@@ -282,12 +301,19 @@ export const useLiveStore = defineStore('live', () => {
     segments.value = []
     speakers.value = new Map()
     sessionSpeakers.value = new Map()
+    sessionPersonNames.value = new Map()
     speakerOverride.value = new Map()
     segSeq = 0
     recStart.value = Date.now()
     rec.value = true
     try {
-      const handle = await startMic({ includeSystemAudio: opts?.includeSystemAudio })
+      const handle = await startMic({
+        includeSystemAudio: opts?.includeSystemAudio,
+        mode: opts?.mode,
+        onSystemAudioEnded: () => {
+          window.toast?.(i18n.global.t('product.live.systemAudioEnded'), 'info')
+        },
+      })
       if (!rec.value) {
         handle.stop()
         return

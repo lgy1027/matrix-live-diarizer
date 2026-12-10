@@ -7,6 +7,7 @@ import { useRouter } from 'vue-router'
 import { spkColor } from '../utils/spk'
 import { fmtClock } from '../utils/format'
 import { getModels, type ModelsInfo } from '../api/engines'
+import type { AudioCaptureMode } from '../utils/audio'
 import SpeakerLabel from '../components/SpeakerLabel.vue'
 import EmText from '../components/EmText.vue'
 
@@ -18,7 +19,7 @@ const router = useRouter()
 const waveCanvas = ref<HTMLCanvasElement | null>(null)
 const models = ref<ModelsInfo | null>(null)
 const plannedTitle = ref('')
-const includeSystemAudio = ref(false)
+const audioMode = ref<AudioCaptureMode>('mic')
 
 function fmtTime(sec: number) {
   return fmtClock(sec)
@@ -59,7 +60,7 @@ async function toggleRec() {
     const meetingId = await live.finishRec()
     if (meetingId) router.push({ name: 'meeting-detail', params: { id: meetingId } })
   } else {
-    await live.startRec(plannedTitle.value.trim(), { includeSystemAudio: includeSystemAudio.value })
+    await live.startRec(plannedTitle.value.trim(), { mode: audioMode.value })
   }
 }
 
@@ -180,10 +181,22 @@ onMounted(() => {
             <span style="margin-left: 14px" v-else-if="live.wsState === 'disconnected'">{{ t('live.disconnected') }}</span>
           </div>
           <div style="margin-left: auto; display: flex; gap: 10px; align-items: center">
-            <label v-if="!live.rec" class="sys-audio-toggle" :title="t('product.live.systemAudioHint')">
-              <input v-model="includeSystemAudio" type="checkbox">
-              <span>{{ t('product.live.systemAudio') }}</span>
-            </label>
+            <div v-if="!live.rec" class="audio-mode-group" role="group" :title="t('product.live.systemAudioHint')">
+              <button
+                v-for="opt in ([
+                  { id: 'mic', label: t('product.live.audioModeMic') },
+                  { id: 'mic+system', label: t('product.live.audioModeBoth') },
+                  { id: 'system', label: t('product.live.audioModeSystem') },
+                ] as const)"
+                :key="opt.id"
+                type="button"
+                class="audio-mode-btn"
+                :class="{ active: audioMode === opt.id }"
+                @click="audioMode = opt.id"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
             <button v-if="live.rec || live.segments.length > 0" class="btn ghost" type="button" :title="t('view.live.clearBtn.title')" @click="clearTranscript">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>
               <span>{{ t('view.live.clearBtn') || '清空' }}</span>
@@ -259,9 +272,11 @@ onMounted(() => {
 }
 .live-meta b { color: var(--text); font-weight: 500; }
 .live-meta .sep { color: var(--text-3); }
-.sys-audio-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--ink-2); color: var(--text-2); font: 11px var(--mono); cursor: pointer; user-select: none; }
-.sys-audio-toggle:hover { border-color: var(--amber); color: var(--text); }
-.sys-audio-toggle input { accent-color: var(--amber); }
+.audio-mode-group { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--ink-2); }
+.audio-mode-btn { padding: 7px 10px; border: 0; border-right: 1px solid var(--border); background: transparent; color: var(--text-2); font: 11px var(--mono); cursor: pointer; transition: background .15s, color .15s; }
+.audio-mode-btn:last-child { border-right: 0; }
+.audio-mode-btn:hover { color: var(--text); }
+.audio-mode-btn.active { background: rgba(255, 107, 53, 0.16); color: var(--amber); }
 .spk-btn { background: none; border: none; padding: 0; text-align: left; cursor: pointer; }
 .spk-btn:hover { opacity: 0.85; }
 .wave-wrap {

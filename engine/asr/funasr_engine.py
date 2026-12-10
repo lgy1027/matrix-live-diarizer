@@ -162,6 +162,14 @@ class FunASREngine:
                 "merge_vad": True,
                 "merge_length_s": 15,
             })
+            try:
+                from app.services.hotwords import format_hotwords_for_asr, resolve_effective_hotwords
+
+                hotwords = resolve_effective_hotwords()
+                if hotwords:
+                    kwargs["hotword"] = format_hotwords_for_asr(hotwords)
+            except Exception:
+                logger.debug("[ASR] 读取热词配置失败，跳过注入", exc_info=True)
         else:
             kwargs.update({
                 "cache": {},
@@ -171,7 +179,13 @@ class FunASREngine:
                 "decoder_chunk_look_back": 1,
             })
 
-        res = self.model.generate(**kwargs)
+        try:
+            res = self.model.generate(**kwargs)
+        except TypeError:
+            if "hotword" not in kwargs:
+                raise
+            kwargs.pop("hotword", None)
+            res = self.model.generate(**kwargs)
         result = self._normalize_result(res)
         if (
             self.kind == "sensevoice"

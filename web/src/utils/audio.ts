@@ -88,30 +88,42 @@ export function resampleTo16k(input: Float32Array, fromRate: number): Float32Arr
   return out
 }
 
+export type AudioCaptureMode = 'mic' | 'mic+system' | 'system'
+
 export interface StartMicOpts {
   includeSystemAudio?: boolean
+  mode?: AudioCaptureMode
+  onSystemAudioEnded?: () => void
 }
 
 export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    const secure = typeof window !== 'undefined' ? window.isSecureContext : true
-    throw new Error(
-      secure
-        ? '当前浏览器不支持麦克风采集 (mediaDevices.getUserMedia 不可用)'
-        : '浏览器禁用非安全上下文的麦克风采集，请改用 https:// 或 http://127.0.0.1 访问',
-    )
+  const mode: AudioCaptureMode = opts?.mode ?? (opts?.includeSystemAudio ? 'mic+system' : 'mic')
+  const wantMic = mode !== 'system'
+  const wantSystem = mode === 'mic+system' || mode === 'system'
+
+  let micStream: MediaStream | null = null
+  if (wantMic) {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      const secure = typeof window !== 'undefined' ? window.isSecureContext : true
+      throw new Error(
+        secure
+          ? '当前浏览器不支持麦克风采集 (mediaDevices.getUserMedia 不可用)'
+          : '浏览器禁用非安全上下文的麦克风采集，请改用 https:// 或 http://127.0.0.1 访问',
+      )
+    }
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+      },
+    })
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-    },
-  })
+
   let sysStream: MediaStream | null = null
-  if (opts?.includeSystemAudio) {
-    if (!navigator.mediaDevices.getDisplayMedia) {
-      stream.getTracks().forEach((t) => t.stop())
+  if (wantSystem) {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      micStream?.getTracks().forEach((t) => t.stop())
       throw new Error('当前浏览器不支持采集系统/标签页音频')
     }
     try {
@@ -123,11 +135,11 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
       sysStream.getVideoTracks().forEach((t) => t.stop())
       if (!sysStream.getAudioTracks().length) {
         sysStream.getTracks().forEach((t) => t.stop())
-        stream.getTracks().forEach((t) => t.stop())
+        micStream?.getTracks().forEach((t) => t.stop())
         throw new Error('未检测到共享音频，请在弹窗中勾选“分享音频/系统声音”')
       }
     } catch (err) {
-      stream.getTracks().forEach((t) => t.stop())
+      micStream?.getTracks().forEach((t) => t.stop())
       sysStream?.getTracks().forEach((t) => t.stop())
       throw err
     }
@@ -143,10 +155,30 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
       `[mic] AudioContext 强制 16kHz 失败, 实际 ${actualSampleRate} Hz — 启用实时降采样`,
     )
   }
-  const source = audioCtx.createMediaStreamSource(stream)
+  const micSource = micStream ? audioCtx.createMediaStreamSource(micStream) : null
   const sysSource = sysStream ? audioCtx.createMediaStreamSource(sysStream) : null
+  const primaryStream = micStream ?? sysStream!
+  const primarySource = micSource ?? sysSource!
+
+  // 双轨混音时适当衰减单路增益，避免叠加后削波失真
+  const mixGain = audioCtx.createGain()
+  mixGain.gain.value = micSource && sysSource ? 0.8 : 1.0
+  micSource?.connect(mixGain)
+  sysSource?.connect(mixGain)
+
+  const handleSysEnded = () => {
+    opts?.onSystemAudioEnded?.()
+  }
+  const sysAudioTracks = sysStream?.getAudioTracks() ?? []
+  sysAudioTracks.forEach((track) => {
+    track.addEventListener('ended', handleSysEnded, { once: true })
+  })
+
   const stopAllStreams = () => {
-    stream.getTracks().forEach((t) => t.stop())
+    sysAudioTracks.forEach((track) => {
+      track.removeEventListener('ended', handleSysEnded)
+    })
+    micStream?.getTracks().forEach((t) => t.stop())
     sysStream?.getTracks().forEach((t) => t.stop())
   }
 
@@ -168,13 +200,12 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
       worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
         if (frameCb && ev.data) frameCb(ev.data)
       }
-      source.connect(worklet)
-      sysSource?.connect(worklet)
+      mixGain.connect(worklet)
       worklet.connect(audioCtx.destination)
       return {
-        stream,
+        stream: primaryStream,
         audioCtx,
-        source,
+        source: primarySource,
         processor: worklet,
         actualSampleRate,
         onFrame: (cb) => {
@@ -184,7 +215,8 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
           frameCb = null
           worklet.port.onmessage = null
           worklet.disconnect()
-          source.disconnect()
+          mixGain.disconnect()
+          micSource?.disconnect()
           sysSource?.disconnect()
           stopAllStreams()
           if (workletUrl) {
@@ -208,13 +240,12 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
   processor.onaudioprocess = (ev) => {
     if (frameCb) frameCb(ev.inputBuffer.getChannelData(0))
   }
-  source.connect(processor)
-  sysSource?.connect(processor)
+  mixGain.connect(processor)
   processor.connect(audioCtx.destination)
   return {
-    stream,
+    stream: primaryStream,
     audioCtx,
-    source,
+    source: primarySource,
     processor,
     actualSampleRate,
     onFrame: (cb) => {
@@ -224,7 +255,8 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
       frameCb = null
       processor.onaudioprocess = null
       processor.disconnect()
-      source.disconnect()
+      mixGain.disconnect()
+      micSource?.disconnect()
       sysSource?.disconnect()
       stopAllStreams()
       if (audioCtx.state !== 'closed') {
