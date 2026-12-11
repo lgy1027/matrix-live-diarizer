@@ -22,7 +22,7 @@ QWEN_ASR_REVISION = os.environ.get(
     "QWEN_ASR_REVISION", "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 )
 QWEN_ALIGNER_REVISION = os.environ.get(
-    "QWEN_ALIGNER_REVISION", "cf1c50164ea3ac48240d12bef5ead74aee0720cc"
+    "QWEN_ALIGNER_REVISION", "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"
 )
 
 
@@ -106,12 +106,19 @@ class ASREngine:
                         if result["cancelled"]:
                             return
                         logger.info("[ASR] 加载 forced aligner (Qwen3-ForcedAligner-0.6B)")
-                        forced_aligner_id = resolve_hf(
-                            "Qwen/Qwen3-ForcedAligner-0.6B", "asr",
-                            "Qwen3-ForcedAligner-0.6B",
-                            revision=QWEN_ALIGNER_REVISION,
-                        )
-                        logger.info("[ASR] forced aligner 本地路径: %s", forced_aligner_id)
+                        try:
+                            forced_aligner_id = resolve_hf(
+                                "Qwen/Qwen3-ForcedAligner-0.6B", "asr",
+                                "Qwen3-ForcedAligner-0.6B",
+                                revision=QWEN_ALIGNER_REVISION,
+                            )
+                            logger.info("[ASR] forced aligner 本地路径: %s", forced_aligner_id)
+                        except Exception as align_exc:
+                            logger.warning(
+                                "[ASR] forced aligner 加载失败，降级为无字级时间戳模式: %s",
+                                align_exc,
+                            )
+                            forced_aligner_id = None
                     if result["cancelled"]:
                         return
                     result["asr_model"] = Qwen3ASRModel.from_pretrained(
