@@ -749,9 +749,17 @@ class MeetingProcessor:
                     else:
                         turns = diarizer.diarize(audio_path)
                     if turns:
+                        from app.services.local_diarization import absorb_micro_turns
+
+                        smoothed_turns = self._merge_diarization_turns(
+                            turns, max_gap_sec=0.6
+                        )
+                        smoothed_turns = absorb_micro_turns(
+                            smoothed_turns, min_turn_sec=1.0, max_gap_sec=0.6
+                        )
                         self._last_diarization_provider = "pyannote-community-1"
-                        self._last_diarization_turns = list(turns)
-                        return align_speakers_to_segments(turns, segments), "completed", None
+                        self._last_diarization_turns = list(smoothed_turns)
+                        return align_speakers_to_segments(smoothed_turns, segments), "completed", None
                     pyannote_err = diarizer.last_error or "未检测到可用的说话人片段"
                 else:
                     pyannote_err = getattr(diarizer, "last_error", None) or "说话人分离模型未配置"
