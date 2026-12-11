@@ -757,6 +757,17 @@ class MeetingProcessor:
                         smoothed_turns = absorb_micro_turns(
                             smoothed_turns, min_turn_sec=1.0, max_gap_sec=0.6
                         )
+                        if audio is not None:
+                            snapshot = (
+                                self.runtime.snapshot()
+                                if self.runtime is not None and hasattr(self.runtime, "snapshot")
+                                else None
+                            )
+                            speaker_engine = snapshot.speaker if snapshot is not None else None
+                            if speaker_engine is not None and hasattr(speaker_engine, "extract_feat"):
+                                smoothed_turns = self._recluster_diarization_turns(
+                                    audio, smoothed_turns, speaker_engine
+                                )
                         self._last_diarization_provider = "pyannote-community-1"
                         self._last_diarization_turns = list(smoothed_turns)
                         return align_speakers_to_segments(smoothed_turns, segments), "completed", None
@@ -795,6 +806,67 @@ class MeetingProcessor:
                     logger.warning("本地聚类说话人分离失败: %s", exc)
 
         return segments, "unavailable", pyannote_err or "说话人分离模型未配置"
+
+    @staticmethod
+    def _recluster_diarization_turns(
+        audio: np.ndarray,
+        turns: list[tuple[float, float, str]],
+        speaker_engine: object,
+        *,
+        distance_threshold: float = 0.45,
+    ) -> list[tuple[float, float, str]]:
+        """Re-cluster pyannote turn boundaries using the active Mandarin speaker engine."""
+        if len(turns) < 2:
+            return turns
+        from app.services.local_diarization import absorb_micro_turns, cluster_embeddings
+
+        sample_rate = config.audio.sample_rate
+        valid_indices: list[int] = []
+        vectors: list[np.ndarray] = []
+        for idx, (st, et, _) in enumerate(turns):
+            if (et - st) < 1.0:
+                continue
+            s_idx = max(0, int(st * sample_rate))
+            e_idx = min(len(audio), int(et * sample_rate))
+            if e_idx <= s_idx:
+                continue
+            piece = np.asarray(audio[s_idx:e_idx], dtype=np.float32)
+            trimmed = MeetingProcessor._trim_piece_silence(piece, sample_rate)
+            if len(trimmed) < int(0.8 * sample_rate):
+                trimmed = piece
+            res = speaker_engine.extract_feat(trimmed)
+            emb = res[0] if isinstance(res, tuple) else res
+            if emb is None:
+                continue
+            vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(vec))
+            if not np.isfinite(vec).all() or norm <= 1e-6:
+                continue
+            valid_indices.append(idx)
+            vectors.append(vec / norm)
+
+        if len(vectors) < 2:
+            return turns
+
+        cluster_ids = cluster_embeddings(
+            np.stack(vectors), distance_threshold=distance_threshold, method="ahc"
+        )
+        idx_to_cluster = dict(zip(valid_indices, cluster_ids))
+        reassigned: list[tuple[float, float, str]] = []
+        for idx, (st, et, orig_lbl) in enumerate(turns):
+            cid = idx_to_cluster.get(idx)
+            if cid is None and valid_indices:
+                # 短于 1s 的片段归入时间最近的已聚类轮次
+                nearest_idx = min(
+                    valid_indices,
+                    key=lambda vi: min(abs(turns[vi][0] - et), abs(st - turns[vi][1])),
+                )
+                cid = idx_to_cluster[nearest_idx]
+            lbl = f"SPEAKER_{cid:02d}" if cid is not None else orig_lbl
+            reassigned.append((st, et, lbl))
+
+        merged = MeetingProcessor._merge_diarization_turns(reassigned, max_gap_sec=0.6)
+        return absorb_micro_turns(merged, min_turn_sec=1.0, max_gap_sec=0.6)
 
     @staticmethod
     def _merge_diarization_turns(

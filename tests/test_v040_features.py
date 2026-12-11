@@ -313,3 +313,42 @@ def test_word_alignment_keeps_punctuation_and_absorbs_flicker():
     assert aligned[0]["text"] == "我们今天开会，确定。"
     assert aligned[1]["speaker"] == "SPEAKER_02"
     assert aligned[1]["text"] == "收到"
+
+
+def test_recluster_diarization_turns_fixes_pyannote_split_and_merge():
+    from app.services.meeting_processor import MeetingProcessor
+
+    sr = 16000
+    audio = np.ones(12 * sr, dtype=np.float32) * 0.1
+    # Mock speaker engine: turns 0 & 1 have same voice (+x), turn 2 has orthogonal voice (+y)
+    class FakeSpeakerEngine:
+        def extract_feat(self, piece):
+            # Distinguish by start sample encoded? Use length-independent check via call counter
+            pass
+
+    calls = {"n": 0}
+    vecs = [
+        np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.95, 0.1, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0], dtype=np.float32),
+    ]
+
+    class SeqSpeakerEngine:
+        def extract_feat(self, _piece):
+            v = vecs[calls["n"]]
+            calls["n"] += 1
+            return v, 2.0
+
+    # Pyannote wrongly split turn 0 & 1 into SPEAKER_03 & SPEAKER_00, and merged turn 2 into SPEAKER_03
+    turns = [
+        (0.0, 2.0, "SPEAKER_03"),
+        (2.1, 5.0, "SPEAKER_00"),
+        (6.0, 9.0, "SPEAKER_03"),
+    ]
+    out = MeetingProcessor._recluster_diarization_turns(
+        audio, turns, SeqSpeakerEngine(), distance_threshold=0.45
+    )
+    assert len(out) == 2
+    assert out[0][2] == "SPEAKER_00"
+    assert out[0][0] == 0.0 and out[0][1] == 5.0
+    assert out[1][2] == "SPEAKER_01"
