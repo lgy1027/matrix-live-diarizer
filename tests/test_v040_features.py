@@ -280,3 +280,36 @@ async def test_qwen3_asr_injects_hotwords_context_with_cap_and_fallback(tmp_path
     engine.asr_model = LegacyQwenModel()
     res_legacy = await engine.run_asr(np.ones(16000, dtype=np.float32) * 0.1)
     assert res_legacy["text"] == "legacy ok"
+
+
+def test_word_alignment_keeps_punctuation_and_absorbs_flicker():
+    from app.services.speaker_alignment import align_speakers_to_segments
+
+    turns = [
+        (0.0, 2.0, "SPEAKER_00"),
+        (2.0, 2.35, "SPEAKER_01"),
+        (2.35, 5.0, "SPEAKER_00"),
+        (5.0, 8.0, "SPEAKER_02"),
+    ]
+    asr_segments = [
+        {
+            "start": 0.0,
+            "end": 8.0,
+            "text": "我们今天开会，确定方案。",
+            "words": [
+                {"text": "我们", "start": 0.2, "end": 1.0},
+                {"text": "今天", "start": 1.1, "end": 1.9},
+                {"text": "开会", "start": 2.0, "end": 2.35},
+                {"text": "，", "start": 2.35, "end": 2.4},
+                {"text": "确定", "start": 2.5, "end": 4.8},
+                {"text": "。", "start": 5.05, "end": 5.1},
+                {"text": "收到", "start": 5.2, "end": 7.0},
+            ],
+        }
+    ]
+    aligned = align_speakers_to_segments(turns, asr_segments)
+    assert len(aligned) == 2
+    assert aligned[0]["speaker"] == "SPEAKER_00"
+    assert aligned[0]["text"] == "我们今天开会，确定。"
+    assert aligned[1]["speaker"] == "SPEAKER_02"
+    assert aligned[1]["text"] == "收到"

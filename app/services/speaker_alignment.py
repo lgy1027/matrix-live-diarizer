@@ -144,8 +144,14 @@ def align_speakers_to_segments(
 
         groups: list[dict] = []
         for word in words:
+            word_text = str(word.get("text", ""))
             word_start = float(word.get("start", start))
             word_end = float(word.get("end", word_start))
+            # 标点符号始终跟随前一个说话人，避免新段落以句号/逗号开头。
+            if groups and re.fullmatch(r"[\s，。！？、,.!?;；:：…—]+", word_text):
+                groups[-1]["words"].append(word)
+                groups[-1]["end"] = max(groups[-1]["end"], word_end)
+                continue
             speaker, source = _speaker_for_interval(
                 word_start, word_end, turns, gap_tolerance=gap_tolerance
             )
@@ -163,6 +169,31 @@ def align_speakers_to_segments(
                     "end": word_end,
                     "words": [word],
                 })
+
+        # 吸收夹在同说话人之间的极短孤立词组（<= 2 词且 < 0.6s），减少句内抖动。
+        if len(groups) >= 3:
+            smoothed: list[dict] = [groups[0]]
+            idx = 1
+            while idx < len(groups) - 1:
+                prev_g = smoothed[-1]
+                cur_g = groups[idx]
+                next_g = groups[idx + 1]
+                if (
+                    prev_g["speaker"] == next_g["speaker"]
+                    and cur_g["speaker"] != prev_g["speaker"]
+                    and len(cur_g["words"]) <= 2
+                    and (cur_g["end"] - cur_g["start"]) < 0.6
+                ):
+                    prev_g["words"].extend(cur_g["words"])
+                    prev_g["words"].extend(next_g["words"])
+                    prev_g["end"] = max(prev_g["end"], next_g["end"])
+                    idx += 2
+                    continue
+                smoothed.append(cur_g)
+                idx += 1
+            if idx == len(groups) - 1:
+                smoothed.append(groups[-1])
+            groups = smoothed
 
         for group in groups:
             item = dict(segment)
