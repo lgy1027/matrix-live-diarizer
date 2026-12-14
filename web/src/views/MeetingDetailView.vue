@@ -36,7 +36,16 @@ async function loadAudio(){try{revokeAudioUrl();audioUrl.value=await getMeetingA
 async function assignIdentity(speakerId:string,personId:string){if(isRefining.value)return;saving.value=speakerId;try{await confirmSpeaker(String(route.params.id),speakerId,personId||null);await load()}finally{saving.value=''}}
 async function confirmSuggested(speakerId:string,personId?:string){if(personId)await assignIdentity(speakerId,personId)}
 function segmentSpeaker(segment:Segment){return ['auto_matched','confirmed'].includes(segment.identity_status||'')&&segment.person_name?segment.person_name:(segment.speaker_label||t('product.detail.unknown'))}
-async function reprocess(){reprocessing.value=true;try{await reprocessMeeting(String(route.params.id));await load()}catch(e){window.toast?.(`${t('product.detail.reprocessFailed')}: ${e instanceof Error?e.message:e}`,'error')}finally{reprocessing.value=false}}
+function syncJobTracking(){
+  if(detail.value?.meeting.status==='processing'){
+    events.start()
+    polling.start()
+  }else{
+    events.stop()
+    polling.stop()
+  }
+}
+async function reprocess(){reprocessing.value=true;try{events.stop();polling.stop();await reprocessMeeting(String(route.params.id));events.start();await load();syncJobTracking()}catch(e){events.stop();polling.stop();window.toast?.(`${t('product.detail.reprocessFailed')}: ${e instanceof Error?e.message:e}`,'error')}finally{reprocessing.value=false}}
 function seek(segment:Segment){activeSegmentId.value=segment.id;player.value?.seekTo(segment.start_time)}
 function onAudioTimeUpdate(tCur:number){if(!detail.value)return;const hit=detail.value.segments.find(s=>tCur>=s.start_time&&tCur<=s.end_time);if(hit&&hit.id!==activeSegmentId.value){activeSegmentId.value=hit.id;document.getElementById(`segment-${hit.id}`)?.scrollIntoView({behavior:'smooth',block:'nearest'})}}
 async function enrollSpeakerVoice(s:Speaker){if(!s.person_id||!detail.value)return;enrolling.value=s.id;try{await enrollSampleFromMeeting(s.person_id,detail.value.meeting.id,s.id);window.toast?.(t('product.detail.enrollVoiceOk',{name:s.person_name||s.label}),'ok')}catch(e){const ax=e as {response?:{data?:{detail?:string}},message?:string};window.toast?.(ax?.response?.data?.detail||(e instanceof Error?e.message:String(e)),'error')}finally{enrolling.value=''}}
@@ -80,7 +89,7 @@ async function initDetail(){
   polling.stop()
   revokeAudioUrl()
   await Promise.all([load(true),loadAudio()])
-  if(detail.value?.meeting.status==='processing')events.start()
+  syncJobTracking()
   const segment=Number(route.query.segment)
   if(segment){requestAnimationFrame(()=>document.getElementById(`segment-${segment}`)?.scrollIntoView({behavior:'smooth',block:'center'}))}
   const tParam=Number(route.query.t)
