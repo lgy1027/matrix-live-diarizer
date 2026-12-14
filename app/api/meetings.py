@@ -515,3 +515,22 @@ def split_meeting_speaker(
         "new_speaker_id": new_speaker_id,
         "segments_updated": len(body.segment_ids),
     }
+
+
+@router.post("/{meeting_id}/speakers/refine-semantic")
+async def refine_meeting_speakers_semantically(
+    meeting_id: str,
+    request: Request,
+):
+    """基于 DiarizationLM 语义（或本地启发式回退）校准说话人边界归属."""
+    await asyncio.to_thread(_require_mutable_meeting, request, meeting_id)
+    from app.api.llm import _get_gateway
+    from app.services.diarization_lm import refine_speakers_semantically
+
+    gateway = await asyncio.to_thread(_get_gateway, request)
+    try:
+        return await refine_speakers_semantically(
+            request.app.state.meeting_repo, gateway, meeting_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

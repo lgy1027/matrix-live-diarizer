@@ -6,31 +6,35 @@ export interface MicHandle {
   source: MediaStreamAudioSourceNode
   processor: ScriptProcessorNode | AudioWorkletNode
   actualSampleRate: number
+  channels: 1 | 2
   onFrame: (cb: (samples: Float32Array) => void) => void
   stop: () => void
 }
 
 const WORKLET_CODE = `
 class MatrixPcmProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super()
-    this._buf = new Float32Array(2048)
+    this._channels = (options && options.processorOptions && options.processorOptions.channels === 2) ? 2 : 1
+    this._frames = 2048
+    this._buf = new Float32Array(this._frames * this._channels)
     this._offset = 0
   }
   process(inputs) {
-    const input = inputs[0] && inputs[0][0]
-    if (!input) return true
-    let i = 0
-    while (i < input.length) {
-      const space = this._buf.length - this._offset
-      const take = Math.min(space, input.length - i)
-      this._buf.set(input.subarray(i, i + take), this._offset)
-      this._offset += take
-      i += take
+    const ch0 = inputs[0] && inputs[0][0]
+    if (!ch0) return true
+    const ch1 = this._channels === 2 ? (inputs[0][1] || ch0) : null
+    for (let i = 0; i < ch0.length; i++) {
+      if (this._channels === 2) {
+        this._buf[this._offset++] = ch0[i]
+        this._buf[this._offset++] = ch1 ? ch1[i] : 0
+      } else {
+        this._buf[this._offset++] = ch0[i]
+      }
       if (this._offset >= this._buf.length) {
         const out = this._buf
         this.port.postMessage(out, [out.buffer])
-        this._buf = new Float32Array(2048)
+        this._buf = new Float32Array(this._frames * this._channels)
         this._offset = 0
       }
     }
@@ -84,6 +88,25 @@ export function resampleTo16k(input: Float32Array, fromRate: number): Float32Arr
     const a = input[idx]
     const b = idx + 1 < input.length ? input[idx + 1] : a
     out[i] = a + (b - a) * frac
+  }
+  return out
+}
+
+export function resampleStereoTo16k(interleaved: Float32Array, fromRate: number): Float32Array {
+  if (fromRate === 16000 || fromRate < 16000) return interleaved
+  const frames = Math.floor(interleaved.length / 2)
+  const left = new Float32Array(frames)
+  const right = new Float32Array(frames)
+  for (let i = 0; i < frames; i++) {
+    left[i] = interleaved[i * 2]
+    right[i] = interleaved[i * 2 + 1]
+  }
+  const l16 = resampleTo16k(left, fromRate)
+  const r16 = resampleTo16k(right, fromRate)
+  const out = new Float32Array(l16.length * 2)
+  for (let i = 0; i < l16.length; i++) {
+    out[i * 2] = l16[i]
+    out[i * 2 + 1] = r16[i]
   }
   return out
 }
@@ -159,12 +182,18 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
   const sysSource = sysStream ? audioCtx.createMediaStreamSource(sysStream) : null
   const primaryStream = micStream ?? sysStream!
   const primarySource = micSource ?? sysSource!
+  const channels: 1 | 2 = micSource && sysSource ? 2 : 1
 
-  // 双轨混音时适当衰减单路增益，避免叠加后削波失真
-  const mixGain = audioCtx.createGain()
-  mixGain.gain.value = micSource && sysSource ? 0.8 : 1.0
-  micSource?.connect(mixGain)
-  sysSource?.connect(mixGain)
+  // 双轨模式走立体声物理分轨（左声道=本地麦克风，右声道=系统音频），单轨走单声道
+  const mixNode: AudioNode = channels === 2 ? audioCtx.createChannelMerger(2) : audioCtx.createGain()
+  if (channels === 2) {
+    micSource!.connect(mixNode, 0, 0)
+    sysSource!.connect(mixNode, 0, 1)
+  } else {
+    ;(mixNode as GainNode).gain.value = 1.0
+    micSource?.connect(mixNode)
+    sysSource?.connect(mixNode)
+  }
 
   const handleSysEnded = () => {
     opts?.onSystemAudioEnded?.()
@@ -196,11 +225,16 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
         new Blob([WORKLET_CODE], { type: 'application/javascript' }),
       )
       await audioCtx.audioWorklet.addModule(workletUrl)
-      const worklet = new AudioWorkletNode(audioCtx, 'matrix-pcm-processor')
+      const worklet = new AudioWorkletNode(audioCtx, 'matrix-pcm-processor', {
+        numberOfInputs: 1,
+        channelCount: channels,
+        channelCountMode: 'explicit',
+        processorOptions: { channels },
+      })
       worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
         if (frameCb && ev.data) frameCb(ev.data)
       }
-      mixGain.connect(worklet)
+      mixNode.connect(worklet)
       worklet.connect(audioCtx.destination)
       return {
         stream: primaryStream,
@@ -208,6 +242,7 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
         source: primarySource,
         processor: worklet,
         actualSampleRate,
+        channels,
         onFrame: (cb) => {
           frameCb = cb
         },
@@ -215,7 +250,7 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
           frameCb = null
           worklet.port.onmessage = null
           worklet.disconnect()
-          mixGain.disconnect()
+          mixNode.disconnect()
           micSource?.disconnect()
           sysSource?.disconnect()
           stopAllStreams()
@@ -236,11 +271,23 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
     }
   }
 
-  const processor = audioCtx.createScriptProcessor(2048, 1, 1)
+  const processor = audioCtx.createScriptProcessor(2048, channels, 1)
   processor.onaudioprocess = (ev) => {
-    if (frameCb) frameCb(ev.inputBuffer.getChannelData(0))
+    if (!frameCb) return
+    if (channels === 2) {
+      const l = ev.inputBuffer.getChannelData(0)
+      const r = ev.inputBuffer.getChannelData(1)
+      const interleaved = new Float32Array(l.length * 2)
+      for (let i = 0; i < l.length; i++) {
+        interleaved[i * 2] = l[i]
+        interleaved[i * 2 + 1] = r[i]
+      }
+      frameCb(interleaved)
+    } else {
+      frameCb(ev.inputBuffer.getChannelData(0))
+    }
   }
-  mixGain.connect(processor)
+  mixNode.connect(processor)
   processor.connect(audioCtx.destination)
   return {
     stream: primaryStream,
@@ -248,6 +295,7 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
     source: primarySource,
     processor,
     actualSampleRate,
+    channels,
     onFrame: (cb) => {
       frameCb = cb
     },
@@ -255,7 +303,7 @@ export async function startMic(opts?: StartMicOpts): Promise<MicHandle> {
       frameCb = null
       processor.onaudioprocess = null
       processor.disconnect()
-      mixGain.disconnect()
+      mixNode.disconnect()
       micSource?.disconnect()
       sysSource?.disconnect()
       stopAllStreams()

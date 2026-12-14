@@ -29,6 +29,70 @@ def apply_snorm(
     return 0.5 * (z_probe + z_enroll)
 
 
+_COHORT_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
+def default_impostor_cohort(dim: int, count: int = 32) -> np.ndarray:
+    """Deterministic unit-sphere background cohort for Adaptive S-Norm."""
+    key = (int(dim), int(count))
+    cached = _COHORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rng = np.random.default_rng(20260401 + int(dim))
+    mat = rng.standard_normal((count, dim)).astype(np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    mat = mat / np.maximum(norms, 1e-8)
+    _COHORT_CACHE[key] = mat
+    return mat
+
+
+def adaptive_snorm(
+    raw_score: float,
+    probe_unit: np.ndarray,
+    enroll_unit: np.ndarray,
+    cohort: np.ndarray | None = None,
+    *,
+    top_k: int = 16,
+) -> float:
+    """Adaptive S-Norm (AS-Norm) selecting top-k closest impostors per trial."""
+    mat = cohort if cohort is not None and len(cohort) >= 4 else default_impostor_cohort(probe_unit.size)
+    if mat.shape[1] != probe_unit.size:
+        return raw_score
+    p_scores = np.sort(mat @ probe_unit)[-min(top_k, len(mat)) :]
+    e_scores = np.sort(mat @ enroll_unit)[-min(top_k, len(mat)) :]
+    return apply_snorm(raw_score, p_scores.tolist(), e_scores.tolist())
+
+
+def _build_sub_prototypes(
+    vecs: np.ndarray,
+    weights: np.ndarray,
+    *,
+    merge_cos: float = 0.72,
+    max_prototypes: int = 3,
+) -> list[np.ndarray]:
+    """Group multi-device enrollment samples into up to `max_prototypes` sub-centroids."""
+    clusters: list[tuple[np.ndarray, float]] = []
+    for vec, w in zip(vecs, weights):
+        weight = float(w)
+        best_idx = -1
+        best_sim = -1.0
+        for idx, (c_vec, _) in enumerate(clusters):
+            sim = float(np.dot(vec, c_vec))
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+        if best_idx >= 0 and (best_sim >= merge_cos or len(clusters) >= max_prototypes):
+            prev_vec, prev_w = clusters[best_idx]
+            total_w = prev_w + weight
+            merged = (prev_vec * prev_w + vec * weight) / max(total_w, 1e-8)
+            m_norm = float(np.linalg.norm(merged))
+            if m_norm > 1e-8:
+                clusters[best_idx] = (merged / m_norm, total_w)
+        else:
+            clusters.append((vec, weight))
+    return [c[0] for c in clusters]
+
+
 @dataclass(frozen=True)
 class IdentityMatchDecision:
     person_id: str | None
@@ -97,7 +161,12 @@ def _rank_people_with_entries(
         )
         top_k = sorted((item[2] for item in entries), reverse=True)[:2]
         top_k_score = sum(top_k) / len(top_k)
-        return 0.55 * centroid_score + 0.45 * top_k_score
+        base_score = 0.55 * centroid_score + 0.45 * top_k_score
+        if len(entries) >= 3:
+            protos = _build_sub_prototypes(vecs, weights)
+            best_proto = max(float(np.dot(current_unit, p)) for p in protos)
+            return max(base_score, 0.65 * best_proto + 0.35 * top_k_score)
+        return base_score
 
     ranked = sorted(
         ((person_id, _person_score(entries)) for person_id, entries in per_person.items()),
@@ -158,7 +227,13 @@ def _person_similarity(
     c_norm = float(np.linalg.norm(centroid))
     centroid_score = float(np.dot(query_unit, centroid / c_norm)) if c_norm > 1e-8 else 0.0
     top_k = sorted((float(np.dot(query_unit, item[0])) for item in entries), reverse=True)[:2]
-    return 0.55 * centroid_score + 0.45 * (sum(top_k) / len(top_k))
+    top_k_score = sum(top_k) / len(top_k)
+    base_score = 0.55 * centroid_score + 0.45 * top_k_score
+    if len(entries) >= 3:
+        protos = _build_sub_prototypes(vecs, weights)
+        best_proto = max(float(np.dot(query_unit, p)) for p in protos)
+        return max(base_score, 0.65 * best_proto + 0.35 * top_k_score)
+    return base_score
 
 
 def classify_person_match(

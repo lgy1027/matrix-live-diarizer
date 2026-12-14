@@ -49,6 +49,8 @@ export interface MeetingCitation { meeting_id:string; meeting_title:string; segm
 export interface MeetingAskResponse { question:string; answer:string; source:'llm'|'extractive'; citations:MeetingCitation[] }
 export const askMeetings = (question:string, meetingIds?:string[]) => call<MeetingAskResponse>({method:'POST',url:'/v1/meetings/ask',data:{question,meeting_ids:meetingIds}})
 export const mergeMeetingSpeakers = (meetingId:string, targetSpeakerId:string, sourceSpeakerIds:string[]) => call<{target_speaker_id:string;merged_source_ids:string[];segments_updated:number}>({method:'POST',url:`/v1/meetings/${meetingId}/speakers/merge`,data:{target_speaker_id:targetSpeakerId,source_speaker_ids:sourceSpeakerIds}})
+export const splitMeetingSpeaker = (meetingId:string, sourceSpeakerId:string, segmentIds:number[]) => call<{new_speaker_id:string;segments_updated:number}>({method:'POST',url:`/v1/meetings/${meetingId}/speakers/split`,data:{source_speaker_id:sourceSpeakerId,segment_ids:segmentIds}})
+export const refineSpeakersSemantically = (meetingId:string) => call<{updated:number;source:'llm'|'heuristic';changes:Array<{segment_id:number;target_speaker_id:string;target_speaker_label:string}>}>({method:'POST',url:`/v1/meetings/${meetingId}/speakers/refine-semantic`})
 export const listJobs = () => call<{items:Job[]}>({url:'/v1/jobs'})
 export const cancelJob = (id:string) => call({method:'POST',url:`/v1/jobs/${id}/cancel`})
 export const retryJob = (id:string) => call({method:'POST',url:`/v1/jobs/${id}/retry`})

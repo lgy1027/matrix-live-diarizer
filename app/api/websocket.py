@@ -636,25 +636,28 @@ async def _match_live_person_hint(
             websocket._live_spk_durations = durations
         durations[spk_id] = durations.get(spk_id, 0.0) + audio_duration
 
-        centroids = getattr(websocket, "_live_spk_centroids", None)
-        if centroids is None:
-            centroids = {}
-            websocket._live_spk_centroids = centroids
+        # AOSC-inspired Top-K Representative Speaker Cache (max 8 longest/cleanest frames per speaker)
+        rep_cache = getattr(websocket, "_live_spk_rep_cache", None)
+        if rep_cache is None:
+            rep_cache = {}
+            websocket._live_spk_rep_cache = rep_cache
         v_norm = float(np.linalg.norm(vec))
         if v_norm > 1e-8 and np.isfinite(vec).all():
             unit_vec = vec / v_norm
             weight = max(0.5, min(float(audio_duration), 10.0))
-            prev = centroids.get(spk_id)
-            if prev is None or prev[0].size != unit_vec.size:
-                centroids[spk_id] = (unit_vec, weight)
-            else:
-                prev_vec, prev_w = prev
-                total_w = min(prev_w + weight, 60.0)
-                blended = prev_vec * (prev_w / total_w) + unit_vec * (weight / total_w)
-                b_norm = float(np.linalg.norm(blended))
-                if b_norm > 1e-8:
-                    centroids[spk_id] = (blended / b_norm, total_w)
-        query_vec = centroids[spk_id][0] if spk_id in centroids else vec
+            entries = rep_cache.setdefault(spk_id, [])
+            entries.append((unit_vec, weight))
+            if len(entries) > 8:
+                entries.sort(key=lambda item: item[1], reverse=True)
+                del entries[8:]
+        entries = rep_cache.get(spk_id) or []
+        if entries:
+            ws = np.array([w for _, w in entries], dtype=np.float32)
+            blended = np.average(np.stack([v for v, _ in entries]), axis=0, weights=ws)
+            b_norm = float(np.linalg.norm(blended))
+            query_vec = blended / b_norm if b_norm > 1e-8 else vec
+        else:
+            query_vec = vec
 
         if durations[spk_id] < 1.5:
             return None, None, None
@@ -751,7 +754,10 @@ async def _process_speech_segment(
         _default_name = "Speaker"
         # compare_and_identify 现在返回 (spk_id, score) — 把置信度也透出给前端做可视化
         spk_id, spk_score = "Spk_unknown", 0.0
-        if embedding is not None:
+        dual_role = getattr(websocket, "_last_dual_channel_role", None)
+        if dual_role == "local_mic":
+            spk_id, spk_score = "Spk_local_mic", 0.99
+        elif embedding is not None:
             try:
                 # 包 to_thread:ChromaDB + numpy 同步操作不阻塞 event loop,
                 # 避免多路 live 并发时 collection 写使其他路的 query 排队卡顿。
@@ -1088,6 +1094,10 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
                     # 文本命令：{"action": "rename", "title": "..."}
                     try:
                         cmd = json.loads(message["text"])
+                        if isinstance(cmd, dict) and cmd.get("action") == "audio_format":
+                            ch = int(cmd.get("channels") or 1)
+                            websocket._audio_channels = 2 if ch == 2 else 1
+                            continue
                         if isinstance(cmd, dict) and cmd.get("action") == "stop":
                             logger.info(f"[RECEIVER] {client_id} 收到停止指令，开始排空尾音")
                             stop_event.set()
@@ -1119,6 +1129,17 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
 
                 if message.get("bytes") is not None:
                     data = message["bytes"]
+                    if getattr(websocket, "_audio_channels", 1) == 2 and len(data) >= 4:
+                        stereo = np.frombuffer(data[: (len(data) // 4) * 4], dtype=np.int16)
+                        left = stereo[0::2].astype(np.float32)
+                        right = stereo[1::2].astype(np.float32)
+                        rms_l = float(np.sqrt(np.mean(left * left))) if left.size else 0.0
+                        rms_r = float(np.sqrt(np.mean(right * right))) if right.size else 0.0
+                        if rms_l > 120.0 and rms_l > rms_r * 1.8:
+                            websocket._last_dual_channel_role = "local_mic"
+                        elif rms_r > 120.0 and rms_r > rms_l * 1.8:
+                            websocket._last_dual_channel_role = "remote_system"
+                        data = ((left + right) * 0.5).clip(-32768, 32767).astype(np.int16).tobytes()
                     try:
                         await _append_live_audio(websocket, client_id, data)
                     except Exception as exc:
