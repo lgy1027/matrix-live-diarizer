@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getEngines, getExternalAsrSettings, getHotwordsSettings, getModels, getWebhookSettings, saveExternalAsrSettings, saveHotwordsSettings, saveWebhookSettings, switchAsrEngine, switchEngine, testWebhookSettings, type AsrInfo, type EngineInfo, type ExternalAsrSettings, type HotwordsSettings, type ModelsInfo, type WebhookSettings } from '../api/engines'
+import { getEngines, getExternalAsrSettings, getModels, saveExternalAsrSettings, switchAsrEngine, switchEngine, type AsrInfo, type EngineInfo, type ExternalAsrSettings, type ModelsInfo } from '../api/engines'
 import { fetchLlmModels, getLlmSettings, getLlmStatus, saveLlmSettings, testLlmConnection, getLlmPrompts, saveLlmPrompts, type LlmSettings, type LlmPrompts } from '../api/llm'
 type LlmResp = Awaited<ReturnType<typeof getLlmStatus>>
 import { useDialog } from '../composables/useDialog'
 import EmText from '../components/EmText.vue'
 import PromptEditorDialog from '../components/PromptEditorDialog.vue'
+import HotwordsPanel from '../components/settings/HotwordsPanel.vue'
+import WebhookPanel from '../components/settings/WebhookPanel.vue'
 
 const { t, locale } = useI18n()
 const dialog = useDialog()
@@ -173,20 +175,6 @@ async function load() {
     externalAsr.value = await getExternalAsrSettings()
   } catch {
     externalAsr.value = null
-  }
-  try {
-    const hw = await getHotwordsSettings()
-    hotwordsList.value = hw.words
-    hotwordsText.value = hw.raw_text
-    hotwordsIncludePeople.value = hw.include_people
-    hotwordsEffective.value = hw.effective_words
-  } catch {
-    /* ignore */
-  }
-  try {
-    webhook.value = await getWebhookSettings()
-  } catch {
-    webhook.value = null
   }
   try {
     llm.value = await getLlmStatus()
@@ -359,124 +347,6 @@ async function saveExternalAsrConfig(activate = false) {
     window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
   } finally {
     savingExternalAsr.value = false
-  }
-}
-
-const hotwordsList = ref<string[]>([])
-const hotwordsText = ref('')
-const hotwordsIncludePeople = ref(true)
-const hotwordsEffective = ref<string[]>([])
-const hotwordDraft = ref('')
-const hotwordsBulkMode = ref(false)
-const savingHotwords = ref(false)
-
-const peopleHotwords = computed(() => {
-  if (!hotwordsIncludePeople.value) return []
-  const custom = new Set(hotwordsList.value)
-  return hotwordsEffective.value.filter((w) => !custom.has(w))
-})
-
-function addHotwordDraft() {
-  const raw = hotwordDraft.value.trim()
-  if (!raw) return
-  const parts = raw.split(/[\r\n,，;；]+/).map((s) => s.trim()).filter(Boolean)
-  const next = [...hotwordsList.value]
-  for (const p of parts) {
-    if (!next.includes(p)) next.push(p)
-  }
-  hotwordsList.value = next
-  hotwordsText.value = next.join('\n')
-  hotwordDraft.value = ''
-}
-
-function removeHotword(word: string) {
-  hotwordsList.value = hotwordsList.value.filter((w) => w !== word)
-  hotwordsText.value = hotwordsList.value.join('\n')
-}
-
-function toggleWebhookEvent(ev: string) {
-  if (!webhook.value) return
-  const set = new Set(webhook.value.events)
-  if (set.has(ev)) {
-    if (set.size <= 1) return
-    set.delete(ev)
-  } else {
-    set.add(ev)
-  }
-  webhook.value.events = [...set]
-}
-
-async function saveHotwordsConfig() {
-  try {
-    savingHotwords.value = true
-    const payload = hotwordsBulkMode.value ? hotwordsText.value : hotwordsList.value
-    const saved: HotwordsSettings = await saveHotwordsSettings({
-      words: payload,
-      include_people: hotwordsIncludePeople.value,
-    })
-    hotwordsList.value = saved.words
-    hotwordsText.value = saved.raw_text
-    hotwordsIncludePeople.value = saved.include_people
-    hotwordsEffective.value = saved.effective_words
-    window.toast?.(t('settings.hotwords.saved'), 'ok')
-  } catch (e) {
-    window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
-  } finally {
-    savingHotwords.value = false
-  }
-}
-
-const webhook = ref<WebhookSettings | null>(null)
-const webhookSecret = ref('')
-const clearWebhookSecret = ref(false)
-const savingWebhook = ref(false)
-const testingWebhook = ref(false)
-
-async function saveWebhookConfig() {
-  if (!webhook.value || savingWebhook.value) return
-  try {
-    savingWebhook.value = true
-    webhook.value = await saveWebhookSettings({
-      enabled: webhook.value.enabled,
-      url: webhook.value.url,
-      allow_public: webhook.value.allow_public,
-      events: webhook.value.events,
-      secret: webhookSecret.value.trim() || undefined,
-      clear_secret: clearWebhookSecret.value,
-    })
-    webhookSecret.value = ''
-    clearWebhookSecret.value = false
-    window.toast?.(t('settings.webhook.saved'), 'ok')
-  } catch (e) {
-    window.toast?.(`${t('settings.llm.saveFail') || '保存失败'}: ${e instanceof Error ? e.message : e}`, 'error')
-  } finally {
-    savingWebhook.value = false
-  }
-}
-
-async function runWebhookTest() {
-  if (!webhook.value || testingWebhook.value) return
-  try {
-    testingWebhook.value = true
-    await saveWebhookSettings({
-      enabled: webhook.value.enabled,
-      url: webhook.value.url,
-      allow_public: webhook.value.allow_public,
-      events: webhook.value.events,
-      secret: webhookSecret.value.trim() || undefined,
-      clear_secret: clearWebhookSecret.value,
-    })
-    webhookSecret.value = ''
-    clearWebhookSecret.value = false
-    const res = await testWebhookSettings()
-    window.toast?.(
-      t('settings.webhook.testOk', { status: res.status_code ?? 200 }),
-      'ok',
-    )
-  } catch (e) {
-    window.toast?.(`${t('settings.webhook.testFail')}: ${e instanceof Error ? e.message : e}`, 'error')
-  } finally {
-    testingWebhook.value = false
   }
 }
 
@@ -882,153 +752,12 @@ onMounted(load)
 
     <!-- Hotwords -->
     <div v-show="activeTab === 'hotwords'" class="set-single">
-    <div class="set-row">
-      <div class="l llm-head">
-        <span><EmText :text="t('settings.hotwords.title')" /></span>
-        <button type="button" class="btn ghost sm" @click="hotwordsBulkMode = !hotwordsBulkMode">
-          {{ hotwordsBulkMode ? t('settings.hotwords.chipMode') : t('settings.hotwords.bulkMode') }}
-        </button>
-      </div>
-      <div class="d">{{ t('settings.hotwords.hint') }}</div>
-      <div class="hw-engines">
-        <span class="hw-scope">Qwen3-ASR</span>
-        <span class="hw-scope">Paraformer</span>
-        <span class="hw-scope">External HTTP ASR</span>
-        <span class="hw-scope">LLM Prompts</span>
-      </div>
-      <template v-if="!hotwordsBulkMode">
-        <div class="hw-add-row">
-          <input
-            v-model="hotwordDraft"
-            :placeholder="t('settings.hotwords.addPlaceholder')"
-            @keydown.enter.prevent="addHotwordDraft"
-          />
-          <button type="button" class="btn ghost sm" :disabled="!hotwordDraft.trim()" @click="addHotwordDraft">
-            + {{ t('settings.hotwords.addBtn') }}
-          </button>
-        </div>
-        <div v-if="hotwordsList.length" class="hw-chips">
-          <span v-for="w in hotwordsList" :key="w" class="hw-chip">
-            <span>{{ w }}</span>
-            <button type="button" :aria-label="w" @click="removeHotword(w)">×</button>
-          </span>
-        </div>
-        <div v-else class="hw-empty">{{ t('settings.hotwords.empty') }}</div>
-      </template>
-      <textarea
-        v-else
-        v-model="hotwordsText"
-        class="hotwords-input"
-        rows="5"
-        :placeholder="t('settings.hotwords.placeholder')"
-      />
-      <div class="llm-options" style="margin-top: 12px">
-        <label>
-          <input v-model="hotwordsIncludePeople" type="checkbox" />
-          <span>{{ t('settings.hotwords.includePeople') }}</span>
-        </label>
-        <span class="hotwords-count">
-          {{ t('settings.hotwords.effectiveCount', { count: hotwordsEffective.length }) }}
-        </span>
-      </div>
-      <div v-if="peopleHotwords.length" class="hw-people-box">
-        <small>{{ t('settings.hotwords.peoplePreview') }}</small>
-        <div class="hw-chips">
-          <span v-for="pw in peopleHotwords" :key="pw" class="hw-chip auto">{{ pw }}</span>
-        </div>
-      </div>
-      <div class="llm-options llm-actions">
-        <button class="btn primary sm" type="button" :disabled="savingHotwords" @click="saveHotwordsConfig">
-          {{ savingHotwords ? (t('settings.llm.saving') || '保存中…') : t('settings.hotwords.save') }}
-        </button>
-      </div>
-    </div>
+      <HotwordsPanel />
     </div>
 
     <!-- Webhook -->
     <div v-show="activeTab === 'integrations'" class="set-single">
-    <div v-if="webhook" class="set-row">
-      <div class="l llm-head">
-        <span><EmText :text="t('settings.webhook.title')" /></span>
-        <span class="wh-proto">JSON POST · HMAC-SHA256</span>
-      </div>
-      <div class="d">{{ t('settings.webhook.hint') }}</div>
-      <div class="llm-mode">
-        <button
-          type="button"
-          :class="{ active: !webhook.enabled }"
-          @click="webhook.enabled = false"
-        >
-          {{ t('settings.llm.off') || '关闭' }}
-        </button>
-        <button
-          type="button"
-          :class="{ active: webhook.enabled }"
-          @click="webhook.enabled = true"
-        >
-          {{ t('settings.webhook.enabled') }}
-        </button>
-      </div>
-      <div class="llm-form">
-        <label class="full">
-          <span>URL</span>
-          <input v-model="webhook.url" type="url" placeholder="http://127.0.0.1:9000/webhook" />
-        </label>
-        <label class="full">
-          <span>{{ t('settings.webhook.secret') }}</span>
-          <input
-            v-model="webhookSecret"
-            type="password"
-            autocomplete="off"
-            :placeholder="webhook.has_secret ? t('settings.llm.apiKeySetPlaceholder') : t('settings.webhook.secretPlaceholder')"
-          />
-        </label>
-      </div>
-      <div class="wh-events">
-        <span class="wh-events-label">{{ t('settings.webhook.eventsLabel') }}</span>
-        <div class="llm-options">
-          <label>
-            <input
-              type="checkbox"
-              :checked="webhook.events.includes('meeting.completed')"
-              @change="toggleWebhookEvent('meeting.completed')"
-            />
-            <span>{{ t('settings.webhook.eventMeeting') }}</span>
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              :checked="webhook.events.includes('note.generated')"
-              @change="toggleWebhookEvent('note.generated')"
-            />
-            <span>{{ t('settings.webhook.eventNote') }}</span>
-          </label>
-        </div>
-      </div>
-      <div class="llm-options llm-toggles">
-        <label>
-          <input v-model="webhook.allow_public" type="checkbox" />
-          <span>{{ t('settings.webhook.allowPublic') }}</span>
-        </label>
-        <label v-if="webhook.has_secret">
-          <input v-model="clearWebhookSecret" type="checkbox" />
-          <span>{{ t('settings.webhook.clearSecret') }}</span>
-        </label>
-      </div>
-      <div class="llm-options llm-actions">
-        <button class="btn primary sm" type="button" :disabled="savingWebhook" @click="saveWebhookConfig">
-          {{ savingWebhook ? (t('settings.llm.saving') || '保存中…') : t('settings.webhook.save') }}
-        </button>
-        <button
-          class="btn ghost sm"
-          type="button"
-          :disabled="!webhook.url.trim() || testingWebhook"
-          @click="runWebhookTest"
-        >
-          {{ testingWebhook ? t('settings.webhook.testing') : t('settings.webhook.test') }}
-        </button>
-      </div>
-    </div>
+      <WebhookPanel />
     </div>
     <PromptEditorDialog
       v-if="showPrompts && llmPrompts"

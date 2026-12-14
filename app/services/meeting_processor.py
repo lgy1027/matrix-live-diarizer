@@ -808,6 +808,63 @@ class MeetingProcessor:
         return segments, "unavailable", pyannote_err or "说话人分离模型未配置"
 
     @staticmethod
+    def _split_long_turns_by_change_points(
+        audio: np.ndarray,
+        turns: list[tuple[float, float, str]],
+        speaker_engine: object,
+        *,
+        min_split_turn_sec: float = 8.0,
+        window_sec: float = 2.5,
+        hop_sec: float = 1.5,
+        change_sim_threshold: float = 0.35,
+    ) -> list[tuple[float, float, str]]:
+        """Detect missed speaker switches inside long diarization turns."""
+        sample_rate = config.audio.sample_rate
+        win_samples = int(window_sec * sample_rate)
+        hop_samples = int(hop_sec * sample_rate)
+        out: list[tuple[float, float, str]] = []
+
+        for st, et, lbl in turns:
+            if (et - st) < min_split_turn_sec:
+                out.append((st, et, lbl))
+                continue
+            s_idx = max(0, int(st * sample_rate))
+            e_idx = min(len(audio), int(et * sample_rate))
+            if (e_idx - s_idx) < win_samples + hop_samples:
+                out.append((st, et, lbl))
+                continue
+
+            sub_vecs: list[tuple[float, np.ndarray]] = []
+            pos = s_idx
+            while pos + win_samples <= e_idx:
+                piece = np.asarray(audio[pos : pos + win_samples], dtype=np.float32)
+                res = speaker_engine.extract_feat(piece)
+                emb = res[0] if isinstance(res, tuple) else res
+                if emb is not None:
+                    vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+                    norm = float(np.linalg.norm(vec))
+                    if np.isfinite(vec).all() and norm > 1e-6:
+                        sub_vecs.append((pos / float(sample_rate), vec / norm))
+                pos += hop_samples
+
+            if len(sub_vecs) < 3:
+                out.append((st, et, lbl))
+                continue
+
+            split_points: list[float] = [st]
+            for i in range(1, len(sub_vecs)):
+                sim = float(np.dot(sub_vecs[i - 1][1], sub_vecs[i][1]))
+                if sim < change_sim_threshold:
+                    mid = round((sub_vecs[i - 1][0] + sub_vecs[i][0] + window_sec) / 2.0, 3)
+                    if mid - split_points[-1] >= 2.0 and (et - mid) >= 2.0:
+                        split_points.append(mid)
+            split_points.append(et)
+
+            for idx_p in range(len(split_points) - 1):
+                out.append((split_points[idx_p], split_points[idx_p + 1], lbl))
+        return out
+
+    @staticmethod
     def _recluster_diarization_turns(
         audio: np.ndarray,
         turns: list[tuple[float, float, str]],
@@ -816,6 +873,11 @@ class MeetingProcessor:
         distance_threshold: float = 0.45,
     ) -> list[tuple[float, float, str]]:
         """Re-cluster pyannote turn boundaries using the active Mandarin speaker engine."""
+        if not turns:
+            return turns
+        turns = MeetingProcessor._split_long_turns_by_change_points(
+            audio, turns, speaker_engine
+        )
         if len(turns) < 2:
             return turns
         from app.services.local_diarization import absorb_micro_turns, cluster_embeddings

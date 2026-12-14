@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+import math
 import re
 from typing import Any
 
@@ -39,13 +41,36 @@ def _fmt_timestamp(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def _score_hit(text: str, title: str, terms: list[str]) -> int:
+def _char_ngrams(text: str) -> Counter[str]:
+    cleaned = re.sub(r"\s+", "", (text or "").lower())
+    if not cleaned:
+        return Counter()
+    grams: list[str] = list(cleaned)
+    for idx in range(len(cleaned) - 1):
+        grams.append(cleaned[idx : idx + 2])
+    return Counter(grams)
+
+
+def _cosine_counter(a: Counter[str], b: Counter[str]) -> float:
+    if not a or not b:
+        return 0.0
+    common = set(a) & set(b)
+    if not common:
+        return 0.0
+    dot = sum(a[k] * b[k] for k in common)
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    return dot / max(na * nb, 1e-8)
+
+
+def _score_hit(text: str, title: str, terms: list[str], q_vec: Counter[str]) -> float:
     hay = f"{title} {text}".lower()
-    score = 0
+    kw_score = 0.0
     for term in terms:
         if term.lower() in hay:
-            score += max(1, len(term))
-    return score
+            kw_score += max(1, len(term))
+    sem_score = _cosine_counter(q_vec, _char_ngrams(f"{title} {text}"))
+    return kw_score + sem_score * 10.0
 
 
 def retrieve_relevant_citations(
@@ -55,7 +80,7 @@ def retrieve_relevant_citations(
     meeting_ids: list[str] | None = None,
     limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Retrieve top matching transcript segments across meetings."""
+    """Retrieve top matching transcript segments using keyword + char-ngram hybrid scoring."""
     terms = _extract_query_terms(question)
     if not terms:
         return []
@@ -63,7 +88,7 @@ def retrieve_relevant_citations(
     allowed_ids = set(meeting_ids) if meeting_ids else None
     candidates: dict[tuple[str, int], dict[str, Any]] = {}
 
-    # Query full question first, then individual extracted terms.
+    # 1. Fast FTS5 / LIKE recall pass.
     queries = [question.strip(), *terms]
     seen_q: set[str] = set()
     for q in queries:
@@ -83,14 +108,48 @@ def retrieve_relevant_citations(
             if key not in candidates:
                 candidates[key] = dict(hit)
 
+    # 2. Semantic fallback/augmentation over recent ready meetings when recall is sparse.
+    if len(candidates) < limit and hasattr(meeting_repo, "list") and hasattr(meeting_repo, "detail"):
+        try:
+            listed = meeting_repo.list(limit=25)
+            rows = listed.get("items", []) if isinstance(listed, dict) else list(listed)
+            for row in rows:
+                mid = str(row.get("id") or "")
+                if not mid or (allowed_ids is not None and mid not in allowed_ids):
+                    continue
+                if row.get("status") not in {None, "ready"}:
+                    continue
+                detail = meeting_repo.detail(mid)
+                if not detail:
+                    continue
+                m_title = detail.get("meeting", {}).get("title") or mid
+                for seg in detail.get("segments") or []:
+                    sid = int(seg.get("id") or 0)
+                    key = (mid, sid)
+                    if key not in candidates and str(seg.get("text") or "").strip():
+                        candidates[key] = {
+                            "meeting_id": mid,
+                            "meeting_title": m_title,
+                            "segment_id": sid,
+                            "start_time": seg.get("start_time", 0.0),
+                            "person_name": seg.get("person_name"),
+                            "speaker_label": seg.get("speaker_label"),
+                            "text": seg.get("text"),
+                        }
+        except Exception:
+            pass
+
     if not candidates:
         return []
 
-    scored: list[tuple[int, dict[str, Any]]] = []
+    q_vec = _char_ngrams(question)
+    scored: list[tuple[float, dict[str, Any]]] = []
     for item in candidates.values():
         text = str(item.get("text") or "")
         title = str(item.get("meeting_title") or "")
-        score = _score_hit(text, title, terms)
+        score = _score_hit(text, title, terms, q_vec)
+        if score <= 0.15:
+            continue
         scored.append((score, item))
 
     scored.sort(key=lambda pair: (-pair[0], -float(pair[1].get("start_time") or 0.0)))

@@ -352,3 +352,99 @@ def test_recluster_diarization_turns_fixes_pyannote_split_and_merge():
     assert out[0][2] == "SPEAKER_00"
     assert out[0][0] == 0.0 and out[0][1] == 5.0
     assert out[1][2] == "SPEAKER_01"
+
+
+def test_long_turn_change_point_detection_splits_missed_switch():
+    from app.services.meeting_processor import MeetingProcessor
+
+    sr = 16000
+    audio = np.ones(10 * sr, dtype=np.float32) * 0.1
+    v_a = np.array([1.0, 0.0], dtype=np.float32)
+    v_b = np.array([0.0, 1.0], dtype=np.float32)
+    # Windows at 0.0..2.5, 1.5..4.0, 3.0..5.5, 4.5..7.0, 6.0..8.5, 7.5..10.0
+    seq = [v_a, v_a, v_a, v_b, v_b, v_b]
+    state = {"i": 0}
+
+    class WindowSpeakerEngine:
+        def extract_feat(self, _piece):
+            idx = min(state["i"], len(seq) - 1)
+            state["i"] += 1
+            return seq[idx], 2.5
+
+    split = MeetingProcessor._split_long_turns_by_change_points(
+        audio, [(0.0, 10.0, "SPEAKER_00")], WindowSpeakerEngine()
+    )
+    assert len(split) == 2
+    assert split[0][0] == 0.0 and 4.0 <= split[0][1] <= 6.0
+    assert split[1][1] == 10.0
+
+
+def test_webhook_feishu_dingtalk_slack_payloads(tmp_path: Path):
+    from app.services.webhook import build_webhook_delivery
+
+    db = Database(tmp_path / "wh_fmt.db")
+    repo = SettingsRepository(db)
+
+    save_webhook_config(
+        repo,
+        enabled=True,
+        url="http://127.0.0.1:9000/feishu",
+        fmt="feishu",
+        allow_public=False,
+        secret="fs-sec",
+    )
+    cfg = get_webhook_config(repo, mask_secret=False)
+    url, headers, body = build_webhook_delivery(
+        cfg, "meeting.completed", {"title": "周会", "duration_sec": 95}, now_sec=1700000000
+    )
+    parsed = json.loads(body)
+    assert parsed["msg_type"] == "text"
+    assert "周会" in parsed["content"]["text"]
+    assert parsed["timestamp"] == "1700000000"
+    assert parsed["sign"]
+
+    save_webhook_config(
+        repo,
+        enabled=True,
+        url="http://127.0.0.1:9000/ding",
+        fmt="dingtalk",
+        allow_public=False,
+        secret="dt-sec",
+    )
+    cfg_dt = get_webhook_config(repo, mask_secret=False)
+    url_dt, _, body_dt = build_webhook_delivery(
+        cfg_dt, "note.generated", {"meeting_id": "m1", "note_type": "summary"}, now_sec=1700000000
+    )
+    assert "timestamp=1700000000000&sign=" in url_dt
+    assert json.loads(body_dt)["msgtype"] == "markdown"
+
+    save_webhook_config(
+        repo,
+        enabled=True,
+        url="http://127.0.0.1:9000/slack",
+        fmt="slack",
+        allow_public=False,
+    )
+    cfg_sl = get_webhook_config(repo, mask_secret=False)
+    _, _, body_sl = build_webhook_delivery(
+        cfg_sl, "webhook.test", {"message": "hello slack"}, now_sec=1700000000
+    )
+    assert json.loads(body_sl) == {"text": "hello slack"}
+
+
+async def test_cross_meeting_qa_hybrid_semantic_fallback(tmp_path: Path):
+    db = Database(tmp_path / "qa_hybrid.db")
+    repo = MeetingRepository(db)
+    mid = repo.create(title="交付评审", source="upload", status="ready")
+    repo.append_live_segment(
+        mid,
+        text="下周三交付计划存在延期风险，需要加派测试资源。",
+        start_time=20.0,
+        end_time=28.0,
+        speaker_label="SPEAKER_00",
+    )
+    # Query uses paraphrased wording without exact FTS phrase match
+    gateway = LLMGateway(LLMConfig(enabled=False))
+    res = await ask_across_meetings(repo, gateway, question="交付计划会不会延期？")
+    assert res["citations"]
+    assert res["citations"][0]["meeting_id"] == mid

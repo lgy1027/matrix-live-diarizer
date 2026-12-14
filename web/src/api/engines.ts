@@ -152,9 +152,12 @@ export async function saveHotwordsSettings(data: { words: string[] | string; inc
   })
 }
 
+export type WebhookFormat = 'generic' | 'feishu' | 'dingtalk' | 'slack'
+
 export interface WebhookSettings {
   enabled: boolean
   url: string
+  format: WebhookFormat
   allow_public: boolean
   events: string[]
   has_secret: boolean
@@ -163,6 +166,7 @@ export interface WebhookSettings {
 export interface WebhookSettingsPayload {
   enabled: boolean
   url: string
+  format: WebhookFormat
   allow_public: boolean
   events: string[]
   secret?: string | null

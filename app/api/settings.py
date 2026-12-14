@@ -171,6 +171,7 @@ class WebhookUpdateRequest(BaseModel):
 
     enabled: bool = False
     url: str = ""
+    format: str = "generic"
     allow_public: bool = False
     events: list[str] = Field(default_factory=lambda: ["meeting.completed", "note.generated"])
     secret: Optional[str] = None
@@ -196,6 +197,7 @@ def update_webhook_settings(body: WebhookUpdateRequest, request: Request):
             request.app.state.settings_repo,
             enabled=body.enabled,
             url=body.url,
+            fmt=body.format,
             allow_public=body.allow_public,
             events=body.events,
             secret=body.secret,
