@@ -105,20 +105,31 @@ class ASREngine:
                     if self.config.asr_word_timestamps:
                         if result["cancelled"]:
                             return
-                        logger.info("[ASR] 加载 forced aligner (Qwen3-ForcedAligner-0.6B)")
-                        try:
-                            forced_aligner_id = resolve_hf(
-                                "Qwen/Qwen3-ForcedAligner-0.6B", "asr",
-                                "Qwen3-ForcedAligner-0.6B",
-                                revision=QWEN_ALIGNER_REVISION,
+                        local_aligner = os.path.join(
+                            os.path.dirname(model_dir), "Qwen3-ForcedAligner-0.6B"
+                        )
+                        if os.path.isdir(local_aligner) and os.listdir(local_aligner):
+                            forced_aligner_id = local_aligner
+                            logger.info("[ASR] 使用本地 forced aligner: %s", forced_aligner_id)
+                        else:
+                            logger.info(
+                                "[ASR] 本地未缓存 Qwen3-ForcedAligner-0.6B，先快速启动并在后台预下载对齐模型"
                             )
-                            logger.info("[ASR] forced aligner 本地路径: %s", forced_aligner_id)
-                        except Exception as align_exc:
-                            logger.warning(
-                                "[ASR] forced aligner 加载失败，降级为无字级时间戳模式: %s",
-                                align_exc,
-                            )
-                            forced_aligner_id = None
+                            def _bg_download_aligner() -> None:
+                                try:
+                                    resolve_hf(
+                                        "Qwen/Qwen3-ForcedAligner-0.6B",
+                                        "asr",
+                                        "Qwen3-ForcedAligner-0.6B",
+                                        revision=QWEN_ALIGNER_REVISION,
+                                    )
+                                except Exception as align_exc:
+                                    logger.debug("[ASR] 后台下载 forced aligner 跳过: %s", align_exc)
+
+                            threading.Thread(
+                                target=_bg_download_aligner,
+                                daemon=True,
+                            ).start()
                     if result["cancelled"]:
                         return
                     result["asr_model"] = Qwen3ASRModel.from_pretrained(
