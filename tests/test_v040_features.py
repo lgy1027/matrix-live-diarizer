@@ -448,3 +448,83 @@ async def test_cross_meeting_qa_hybrid_semantic_fallback(tmp_path: Path):
     res = await ask_across_meetings(repo, gateway, question="交付计划会不会延期？")
     assert res["citations"]
     assert res["citations"][0]["meeting_id"] == mid
+
+
+def test_audio_preprocess_loudness_and_dc_removal():
+    from app.services.audio_preprocess import normalize_for_speaker_embedding
+
+    t = np.linspace(0, 1.0, 16000, dtype=np.float32)
+    quiet_dc = 0.005 * np.sin(2 * np.pi * 440.0 * t) + 0.15
+    cleaned = normalize_for_speaker_embedding(quiet_dc, 16000)
+    assert abs(float(np.mean(cleaned))) < 0.01
+    rms = float(np.sqrt(np.mean(cleaned * cleaned)))
+    assert 0.02 <= rms <= 0.12
+
+
+def test_multi_prototype_matching_and_adaptive_snorm():
+    from app.services.voice_matcher import adaptive_snorm, match_person
+
+    # Person A has 3 samples across two distinct device clusters (+x and +y)
+    # Single centroid would be [0.707, 0.707, 0], whereas multi-prototype preserves both
+    v_dev1_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v_dev1_b = np.array([0.98, 0.1, 0.0, 0.0], dtype=np.float32)
+    v_dev2 = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    samples = [
+        {"person_id": "pA", "model_id": "m1", "embedding": v_dev1_a.tobytes(), "quality_score": 0.9, "effective_speech_sec": 5.0},
+        {"person_id": "pA", "model_id": "m1", "embedding": v_dev1_b.tobytes(), "quality_score": 0.9, "effective_speech_sec": 5.0},
+        {"person_id": "pA", "model_id": "m1", "embedding": v_dev2.tobytes(), "quality_score": 0.9, "effective_speech_sec": 5.0},
+    ]
+    pid, score = match_person(v_dev2, samples, threshold=0.80, margin=0.03, model_id="m1")
+    assert pid == "pA"
+    assert score >= 0.82
+
+    probe = np.ones(16, dtype=np.float32) / np.sqrt(16)
+    z = adaptive_snorm(0.85, probe, probe)
+    assert z > 1.5
+
+
+async def test_diarization_lm_semantic_refinement_and_api(tmp_path: Path, monkeypatch):
+    application = _build_test_app(tmp_path, monkeypatch)
+    client = TestClient(application)
+    repo: MeetingRepository = application.state.meeting_repo
+
+    mid = repo.create(title="语义校准测试", source="live", status="ready")
+    repo.append_live_segment(
+        mid,
+        text="今天我们主要讨论一下下周",
+        start_time=0.0,
+        end_time=2.5,
+        speaker_label="SPEAKER_00",
+    )
+    repo.append_live_segment(
+        mid,
+        text="的发布计划。",
+        start_time=2.6,
+        end_time=3.3,
+        speaker_label="SPEAKER_01",
+    )
+    repo.append_live_segment(
+        mid,
+        text="大家看看时间节点有没有问题。",
+        start_time=3.4,
+        end_time=6.0,
+        speaker_label="SPEAKER_00",
+    )
+
+    r = client.post(f"/v1/meetings/{mid}/speakers/refine-semantic")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["updated"] == 1
+    detail = repo.detail(mid)
+    assert detail is not None
+    spk_ids = {s["meeting_speaker_id"] for s in detail["segments"]}
+    assert len(spk_ids) == 1
+
+
+def test_diarizen_optional_provider_graceful_when_missing():
+    from app.services.diarizen_diarization import DiariZenDiarizer
+
+    dz = DiariZenDiarizer()
+    if not dz.enabled:
+        assert dz.diarize("nonexistent.wav") == []
+        assert dz.last_error

@@ -778,6 +778,31 @@ class MeetingProcessor:
                 logger.warning("pyannote 说话人分离不可用: %s", exc)
                 pyannote_err = str(exc)[:500]
 
+        if engine_pref in {"auto", "diarizen"}:
+            try:
+                from app.services.diarizen_diarization import get_diarizen_diarizer
+
+                dz = get_diarizen_diarizer()
+                if dz.enabled:
+                    dz_turns = dz.diarize(
+                        audio_path,
+                        waveform=audio,
+                        sample_rate=config.audio.sample_rate,
+                    )
+                    if dz_turns:
+                        from app.services.local_diarization import absorb_micro_turns
+
+                        smoothed = absorb_micro_turns(
+                            self._merge_diarization_turns(dz_turns, max_gap_sec=0.6),
+                            min_turn_sec=1.0,
+                            max_gap_sec=0.6,
+                        )
+                        self._last_diarization_provider = "diarizen"
+                        self._last_diarization_turns = list(smoothed)
+                        return align_speakers_to_segments(smoothed, segments), "completed", None
+            except Exception as exc:
+                logger.warning("DiariZen 说话人分离不可用: %s", exc)
+
         if engine_pref in {"auto", "local", "local_clustering", "ahc"} and audio is not None:
             snapshot = (
                 self.runtime.snapshot()
@@ -871,8 +896,16 @@ class MeetingProcessor:
         speaker_engine: object,
         *,
         distance_threshold: float = 0.45,
+        core_min_sec: float = 1.8,
     ) -> list[tuple[float, float, str]]:
-        """Re-cluster pyannote turn boundaries using the active Mandarin speaker engine."""
+        """Two-stage VBx-inspired re-clustering using Mandarin speaker embeddings.
+
+        Stage 1: Cluster reliable core turns (>= core_min_sec) so short noisy turns
+                 cannot corrupt speaker centroids.
+        Stage 2: Assign shorter turns to the nearest core speaker centroid by cosine
+                 similarity (or nearest temporal neighbor when embedding is unavailable).
+        Stage 3: Apply HMM-style single-turn flicker smoothing and merge adjacent turns.
+        """
         if not turns:
             return turns
         turns = MeetingProcessor._split_long_turns_by_change_points(
@@ -880,13 +913,18 @@ class MeetingProcessor:
         )
         if len(turns) < 2:
             return turns
-        from app.services.local_diarization import absorb_micro_turns, cluster_embeddings
+        from app.services.audio_preprocess import normalize_for_speaker_embedding
+        from app.services.local_diarization import (
+            absorb_micro_turns,
+            cluster_embeddings,
+            smooth_speaker_labels,
+        )
 
         sample_rate = config.audio.sample_rate
-        valid_indices: list[int] = []
-        vectors: list[np.ndarray] = []
+        turn_vecs: dict[int, tuple[np.ndarray, float]] = {}
         for idx, (st, et, _) in enumerate(turns):
-            if (et - st) < 1.0:
+            dur = et - st
+            if dur < 0.6:
                 continue
             s_idx = max(0, int(st * sample_rate))
             e_idx = min(len(audio), int(et * sample_rate))
@@ -894,9 +932,10 @@ class MeetingProcessor:
                 continue
             piece = np.asarray(audio[s_idx:e_idx], dtype=np.float32)
             trimmed = MeetingProcessor._trim_piece_silence(piece, sample_rate)
-            if len(trimmed) < int(0.8 * sample_rate):
+            if len(trimmed) < int(0.5 * sample_rate):
                 trimmed = piece
-            res = speaker_engine.extract_feat(trimmed)
+            cleaned = normalize_for_speaker_embedding(trimmed, sample_rate)
+            res = speaker_engine.extract_feat(cleaned)
             emb = res[0] if isinstance(res, tuple) else res
             if emb is None:
                 continue
@@ -904,26 +943,61 @@ class MeetingProcessor:
             norm = float(np.linalg.norm(vec))
             if not np.isfinite(vec).all() or norm <= 1e-6:
                 continue
-            valid_indices.append(idx)
-            vectors.append(vec / norm)
+            turn_vecs[idx] = (vec / norm, dur)
 
-        if len(vectors) < 2:
+        core_indices = [i for i, (_, d) in turn_vecs.items() if d >= core_min_sec]
+        if len(core_indices) < 2:
+            core_indices = [i for i, (_, d) in turn_vecs.items() if d >= 1.0]
+        if len(core_indices) < 2:
             return turns
 
-        cluster_ids = cluster_embeddings(
-            np.stack(vectors), distance_threshold=distance_threshold, method="ahc"
+        core_vecs = np.stack([turn_vecs[i][0] for i in core_indices])
+        core_cluster_ids = cluster_embeddings(
+            core_vecs, distance_threshold=distance_threshold, method="ahc"
         )
-        idx_to_cluster = dict(zip(valid_indices, cluster_ids))
+        idx_to_cluster: dict[int, int] = dict(zip(core_indices, core_cluster_ids))
+
+        # Build duration-weighted centroids for each core cluster.
+        centroids: dict[int, np.ndarray] = {}
+        for cid in set(core_cluster_ids):
+            members = [i for i in core_indices if idx_to_cluster[i] == cid]
+            ws = np.array([min(turn_vecs[i][1], 10.0) for i in members], dtype=np.float32)
+            mean = np.average(np.stack([turn_vecs[i][0] for i in members]), axis=0, weights=ws)
+            m_norm = float(np.linalg.norm(mean))
+            if m_norm > 1e-6:
+                centroids[cid] = mean / m_norm
+
+        # Stage 2: Assign non-core turns to nearest centroid (or nearest neighbor).
+        for idx, (st, et, _) in enumerate(turns):
+            if idx in idx_to_cluster:
+                continue
+            if idx in turn_vecs and centroids:
+                vec = turn_vecs[idx][0]
+                best_cid, best_sim = max(
+                    ((cid, float(np.dot(vec, c))) for cid, c in centroids.items()),
+                    key=lambda pair: pair[1],
+                )
+                if best_sim >= 0.25:
+                    idx_to_cluster[idx] = best_cid
+                    continue
+            nearest_idx = min(
+                core_indices,
+                key=lambda vi: min(abs(turns[vi][0] - et), abs(st - turns[vi][1])),
+            )
+            idx_to_cluster[idx] = idx_to_cluster[nearest_idx]
+
+        # Stage 3: HMM-style flicker smoothing over turns that have embeddings.
+        emb_ordered_indices = [i for i in range(len(turns)) if i in turn_vecs]
+        if len(emb_ordered_indices) >= 3:
+            seq_labels = [idx_to_cluster[i] for i in emb_ordered_indices]
+            seq_embs = np.stack([turn_vecs[i][0] for i in emb_ordered_indices])
+            smoothed_seq = smooth_speaker_labels(seq_labels, seq_embs, min_neighbor_sim=0.38)
+            for i, new_cid in zip(emb_ordered_indices, smoothed_seq):
+                idx_to_cluster[i] = new_cid
+
         reassigned: list[tuple[float, float, str]] = []
         for idx, (st, et, orig_lbl) in enumerate(turns):
             cid = idx_to_cluster.get(idx)
-            if cid is None and valid_indices:
-                # 短于 1s 的片段归入时间最近的已聚类轮次
-                nearest_idx = min(
-                    valid_indices,
-                    key=lambda vi: min(abs(turns[vi][0] - et), abs(st - turns[vi][1])),
-                )
-                cid = idx_to_cluster[nearest_idx]
             lbl = f"SPEAKER_{cid:02d}" if cid is not None else orig_lbl
             reassigned.append((st, et, lbl))
 

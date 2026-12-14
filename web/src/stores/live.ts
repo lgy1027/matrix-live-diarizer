@@ -4,7 +4,7 @@ import { ref, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { LiveWs, type AsrMessage, type FinalUtterance, type WsState } from '../ws/liveStream'
 import { useAuthStore } from './auth'
-import { startMic, floatToInt16, rms, resampleTo16k, type AudioCaptureMode, type MicHandle } from '../utils/audio'
+import { startMic, floatToInt16, rms, resampleTo16k, resampleStereoTo16k, type AudioCaptureMode, type MicHandle } from '../utils/audio'
 import { i18n } from '../i18n'
 
 export interface LiveSegment {
@@ -321,14 +321,17 @@ export const useLiveStore = defineStore('live', () => {
       mic = handle
       // bug-fix: 浏览器可能忽略 sampleRate:16000,实际 48kHz — 实时降采样到 16kHz
       const fromRate = mic.actualSampleRate
+      const channels = mic.channels
       const needResample = fromRate !== 16000
       if (needResample) {
-        console.info(`[live] 降采样 ${fromRate}→16000 Hz`)
+        console.info(`[live] 降采样 ${fromRate}→16000 Hz (${channels}ch)`)
       }
       mic.onFrame((inp) => {
         if (!mic) return
         recRMS.value = rms(inp)
-        const pcm16k = needResample ? resampleTo16k(inp, fromRate) : inp
+        const pcm16k = needResample
+          ? (channels === 2 ? resampleStereoTo16k(inp, fromRate) : resampleTo16k(inp, fromRate))
+          : inp
         const i16 = floatToInt16(pcm16k)
         ws?.sendAudio(i16)
       })
@@ -337,6 +340,7 @@ export const useLiveStore = defineStore('live', () => {
         clientId: clientId.value,
         token: auth.token || '',
         initialTitle: sessionTitle.value || undefined,
+        channels,
         onMessage,
         onState: (s) => {
           wsState.value = s

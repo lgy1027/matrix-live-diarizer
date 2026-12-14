@@ -25,6 +25,7 @@ export interface LiveWsOpts {
   clientId: string
   token: string
   initialTitle?: string
+  channels?: 1 | 2
   onMessage: (m: AsrMessage) => void
   onState: (s: WsState) => void
   onClose?: (code: number) => void
@@ -65,6 +66,9 @@ export class LiveWs {
     this.ws.binaryType = 'arraybuffer'
     this.ws.onopen = () => {
       this.sendJson({ action: 'auth', token: this.opts.token })
+      if (this.opts.channels === 2) {
+        this.sendJson({ action: 'audio_format', channels: 2 })
+      }
       if (this.opts.initialTitle?.trim()) {
         this.sendJson({ action: 'rename', title: this.opts.initialTitle.trim() })
       }
