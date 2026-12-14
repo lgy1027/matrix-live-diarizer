@@ -347,45 +347,30 @@ class MeetingProcessor:
                 config.audio.upload_overlap_duration,
             )
         )
-        asr_segments, observed_granularities, observed_languages = (
-            await self._transcribe_chunks(
-                job_id, engines.asr, audio, audio_path, chunk_plan
-            )
+        diarize_first = (
+            meeting.get("processing_mode") == "meeting"
+            and audio is not None
+            and hasattr(engines.asr, "asr_model")
+            and not getattr(engines.asr.asr_model, "forced_aligner", None)
         )
 
-        final_segments = asr_segments
+        asr_segments: list[dict] = []
+        observed_granularities: set[str] = set()
+        observed_languages: set[str] = set()
+        final_segments: list[dict] = []
         alignment_method = "none"
-        if meeting.get("processing_mode") == "meeting":
-            if (
-                meeting.get("source") == "upload"
-                and meeting.get("transcript_state") == "draft"
-                and asr_segments
-            ):
-                await self._checkpoint(job_id, "publishing-draft", 72)
-                self.meeting_repo.replace_generated_transcript(
-                    meeting_id,
-                    [
-                        {
-                            "segment_index": index,
-                            "text": str(segment.get("text") or ""),
-                            "start_time": float(segment.get("start", 0)),
-                            "end_time": float(segment.get("end", 0)),
-                            "speaker_label": None,
-                            "confidence": segment.get("confidence"),
-                            "words": segment.get("words"),
-                        }
-                        for index, segment in enumerate(asr_segments)
-                        if str(segment.get("text") or "").strip()
-                    ],
-                )
+        diarization_status = "not_requested"
+        diarization_error: str | None = None
+
+        if diarize_first:
             self._last_diarization_provider: str | None = None
             self._last_diarization_turns: list[tuple[float, float, str]] = []
-            await self._checkpoint(job_id, "identifying-speakers", 75)
+            await self._checkpoint(job_id, "identifying-speakers", 25)
             async with self.runtime.inference.offline():
-                final_segments, diarization_status, diarization_error = (
+                _, diarization_status, diarization_error = (
                     await await_uninterruptible(
                         asyncio.to_thread(
-                            self._offline_diarize, audio_path, asr_segments, audio,
+                            self._offline_diarize, audio_path, [], audio,
                         )
                     )
                 )
@@ -394,26 +379,91 @@ class MeetingProcessor:
                 diarization_status=diarization_status,
                 diarization_error=diarization_error,
             )
-            alignment_method = (
-                "word-overlap"
-                if any(segment.get("words") for segment in asr_segments)
-                else "segment-overlap"
-            ) if diarization_status == "completed" else "anonymous"
             turns = getattr(self, "_last_diarization_turns", None) or []
-            distinct_speakers = {str(t[2]) for t in turns if len(t) >= 3}
-            if (
-                diarization_status == "completed"
-                and audio is not None
-                and not any(segment.get("words") for segment in asr_segments)
-                and len(distinct_speakers) >= 2
-                and len(asr_segments) < len(turns)
-            ):
+            if diarization_status == "completed" and turns:
+                await self._checkpoint(job_id, "transcribing", 55)
                 turn_segments = await self._transcribe_speaker_turns(
                     job_id, engines.asr, audio, turns
                 )
                 if turn_segments:
+                    asr_segments = turn_segments
                     final_segments = turn_segments
+                    observed_granularities.add("none")
                     alignment_method = "turn-segmented"
+            if not final_segments:
+                asr_segments, observed_granularities, observed_languages = (
+                    await self._transcribe_chunks(
+                        job_id, engines.asr, audio, audio_path, chunk_plan
+                    )
+                )
+                final_segments = asr_segments
+                alignment_method = "anonymous" if diarization_status != "completed" else "segment-overlap"
+        else:
+            asr_segments, observed_granularities, observed_languages = (
+                await self._transcribe_chunks(
+                    job_id, engines.asr, audio, audio_path, chunk_plan
+                )
+            )
+            final_segments = asr_segments
+            if meeting.get("processing_mode") == "meeting":
+                if (
+                    meeting.get("source") == "upload"
+                    and meeting.get("transcript_state") == "draft"
+                    and asr_segments
+                ):
+                    await self._checkpoint(job_id, "publishing-draft", 72)
+                    self.meeting_repo.replace_generated_transcript(
+                        meeting_id,
+                        [
+                            {
+                                "segment_index": index,
+                                "text": str(segment.get("text") or ""),
+                                "start_time": float(segment.get("start", 0)),
+                                "end_time": float(segment.get("end", 0)),
+                                "speaker_label": None,
+                                "confidence": segment.get("confidence"),
+                                "words": segment.get("words"),
+                            }
+                            for index, segment in enumerate(asr_segments)
+                            if str(segment.get("text") or "").strip()
+                        ],
+                    )
+                self._last_diarization_provider = None
+                self._last_diarization_turns = []
+                await self._checkpoint(job_id, "identifying-speakers", 75)
+                async with self.runtime.inference.offline():
+                    final_segments, diarization_status, diarization_error = (
+                        await await_uninterruptible(
+                            asyncio.to_thread(
+                                self._offline_diarize, audio_path, asr_segments, audio,
+                            )
+                        )
+                    )
+                self.meeting_repo.update(
+                    meeting_id,
+                    diarization_status=diarization_status,
+                    diarization_error=diarization_error,
+                )
+                alignment_method = (
+                    "word-overlap"
+                    if any(segment.get("words") for segment in asr_segments)
+                    else "segment-overlap"
+                ) if diarization_status == "completed" else "anonymous"
+                turns = getattr(self, "_last_diarization_turns", None) or []
+                distinct_speakers = {str(t[2]) for t in turns if len(t) >= 3}
+                if (
+                    diarization_status == "completed"
+                    and audio is not None
+                    and not any(segment.get("words") for segment in asr_segments)
+                    and len(distinct_speakers) >= 2
+                    and len(asr_segments) < len(turns)
+                ):
+                    turn_segments = await self._transcribe_speaker_turns(
+                        job_id, engines.asr, audio, turns
+                    )
+                    if turn_segments:
+                        final_segments = turn_segments
+                        alignment_method = "turn-segmented"
 
         await self._checkpoint(job_id, "saving", 92)
         # 全部 chunk 转写后无任何有效文本:音频过短或纯静音。
@@ -838,9 +888,9 @@ class MeetingProcessor:
         turns: list[tuple[float, float, str]],
         speaker_engine: object,
         *,
-        min_split_turn_sec: float = 8.0,
+        min_split_turn_sec: float = 12.0,
         window_sec: float = 2.5,
-        hop_sec: float = 1.5,
+        hop_sec: float = 2.5,
         change_sim_threshold: float = 0.35,
     ) -> list[tuple[float, float, str]]:
         """Detect missed speaker switches inside long diarization turns."""
