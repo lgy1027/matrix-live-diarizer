@@ -372,7 +372,11 @@ def test_long_turn_change_point_detection_splits_missed_switch():
             return seq[idx], 2.5
 
     split = MeetingProcessor._split_long_turns_by_change_points(
-        audio, [(0.0, 10.0, "SPEAKER_00")], WindowSpeakerEngine()
+        audio,
+        [(0.0, 10.0, "SPEAKER_00")],
+        WindowSpeakerEngine(),
+        min_split_turn_sec=8.0,
+        hop_sec=1.5,
     )
     assert len(split) == 2
     assert split[0][0] == 0.0 and 4.0 <= split[0][1] <= 6.0
